@@ -1,0 +1,12 @@
+/result
+/result-*
+/.direnv/
+
+# Project-scope skill installs from the dev shell's reconcile startup hook.
+# Symlinks into the Nix store, not source.
+/.agents/skills/
+/.agents/skills.json
+/.claude/skills
+/.claude/settings.local.json
+
+/target/

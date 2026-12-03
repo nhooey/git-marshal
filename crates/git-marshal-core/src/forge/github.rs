@@ -1,0 +1,493 @@
+//! Thin GitHub REST and typed GraphQL edge backed by `octocrab` and
+//! `graphql_client`.
+
+use graphql_client::{QueryBody, Response as GraphQlResponse};
+use jiff::Timestamp;
+use octocrab::Octocrab;
+use octocrab::params::pulls::State as OctocrabUpdateState;
+use serde::{Deserialize, Serialize};
+use tokio::runtime::{Builder as RuntimeBuilder, Runtime};
+
+use crate::forge::{
+    CheckConclusion, CheckRun, CreatePullRequest, Forge, ForgeError, IssueComment, MergeableState,
+    PullRequest, PullRequestState, RepoId, ReviewDecision, ReviewThread, UpdatePullRequest,
+};
+use crate::stack::PrNumber;
+
+const GET_PULL_REQUEST_QUERY: &str = r#"
+query GetPullRequest($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      number
+      title
+      body
+      state
+      isDraft
+      headRefName
+      headRefOid
+      baseRefName
+      mergeable
+      reviewDecision
+      url
+      comments(first: 100) {
+        nodes {
+          databaseId
+          body
+          createdAt
+          author { login }
+        }
+      }
+      reviewThreads(first: 100) {
+        nodes {
+          id
+          isResolved
+          path
+          line
+        }
+      }
+      commits(last: 1) {
+        nodes {
+          commit {
+            statusCheckRollup {
+              contexts(first: 100) {
+                nodes {
+                  __typename
+                  ... on CheckRun {
+                    name
+                    conclusion
+                    detailsUrl
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+"#;
+
+const LIST_OPEN_PULL_REQUESTS_QUERY: &str = r#"
+query ListOpenPullRequests($owner: String!, $name: String!) {
+  repository(owner: $owner, name: $name) {
+    pullRequests(states: [OPEN], first: 100, orderBy: { field: CREATED_AT, direction: ASC }) {
+      nodes {
+        number
+        title
+        body
+        state
+        isDraft
+        headRefName
+        headRefOid
+        baseRefName
+        mergeable
+        reviewDecision
+        url
+        comments(first: 50) {
+          nodes {
+            databaseId
+            body
+            createdAt
+            author { login }
+          }
+        }
+        reviewThreads(first: 50) {
+          nodes {
+            id
+            isResolved
+            path
+            line
+          }
+        }
+        commits(last: 1) {
+          nodes {
+            commit {
+              statusCheckRollup {
+                contexts(first: 50) {
+                  nodes {
+                    __typename
+                    ... on CheckRun {
+                      name
+                      conclusion
+                      detailsUrl
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+"#;
+
+/// GitHub API client implementing [`Forge`] over REST (`octocrab`) and typed
+/// GraphQL (`graphql_client`).
+#[derive(Debug)]
+pub struct GitHubForge {
+    client: Octocrab,
+    runtime: Runtime,
+}
+
+impl GitHubForge {
+    /// Builds a [`GitHubForge`] authenticated with a personal access or
+    /// fine-grained token.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ForgeError::Api`] if the HTTP client or Tokio runtime fails to
+    /// initialize.
+    pub fn from_token(token: impl Into<String>) -> Result<Self, ForgeError> {
+        let client = Octocrab::builder()
+            .personal_token(token.into())
+            .build()
+            .map_err(|err| ForgeError::Api(err.to_string()))?;
+        let runtime = RuntimeBuilder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|err| ForgeError::Api(err.to_string()))?;
+        Ok(Self { client, runtime })
+    }
+
+    fn execute_graphql<V, D>(&self, body: &QueryBody<V>) -> Result<D, ForgeError>
+    where
+        V: Serialize,
+        D: for<'de> Deserialize<'de>,
+    {
+        let response: GraphQlResponse<D> = self
+            .runtime
+            .block_on(self.client.graphql(body))
+            .map_err(|err| ForgeError::Api(err.to_string()))?;
+
+        if let Some(errors) = response.errors
+            && !errors.is_empty()
+        {
+            let joined = errors
+                .into_iter()
+                .map(|error| error.message)
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(ForgeError::GraphQl(joined));
+        }
+
+        response.data.ok_or_else(|| {
+            ForgeError::InvalidResponse("GraphQL response contained neither data nor errors".into())
+        })
+    }
+}
+
+impl Forge for GitHubForge {
+    fn get_pull_request(&self, repo: &RepoId, number: PrNumber) -> Result<PullRequest, ForgeError> {
+        let number_i64 = i64::try_from(number.get())
+            .map_err(|err| ForgeError::InvalidResponse(err.to_string()))?;
+        let body = QueryBody {
+            variables: GetPullRequestVariables {
+                owner: repo.owner.clone(),
+                name: repo.name.clone(),
+                number: number_i64,
+            },
+            query: GET_PULL_REQUEST_QUERY,
+            operation_name: "GetPullRequest",
+        };
+
+        let data: GetPullRequestData = self.execute_graphql(&body)?;
+        let node = data
+            .repository
+            .and_then(|repository| repository.pull_request)
+            .ok_or_else(|| ForgeError::NotFound {
+                repo: repo.clone(),
+                number,
+            })?;
+
+        convert_gql_pull_request(repo, node)
+    }
+
+    fn list_open_pull_requests(&self, repo: &RepoId) -> Result<Vec<PullRequest>, ForgeError> {
+        let body = QueryBody {
+            variables: ListOpenPullRequestsVariables {
+                owner: repo.owner.clone(),
+                name: repo.name.clone(),
+            },
+            query: LIST_OPEN_PULL_REQUESTS_QUERY,
+            operation_name: "ListOpenPullRequests",
+        };
+
+        let data: ListOpenPullRequestsData = self.execute_graphql(&body)?;
+        let nodes = data
+            .repository
+            .map(|repository| repository.pull_requests.nodes)
+            .unwrap_or_default();
+
+        nodes
+            .into_iter()
+            .flatten()
+            .map(|node| convert_gql_pull_request(repo, node))
+            .collect()
+    }
+
+    fn create_pull_request(
+        &mut self,
+        repo: &RepoId,
+        request: &CreatePullRequest,
+    ) -> Result<PullRequest, ForgeError> {
+        let created = self
+            .runtime
+            .block_on(
+                self.client
+                    .pulls(&repo.owner, &repo.name)
+                    .create(&request.title, &request.head_ref, &request.base_ref)
+                    .body(&request.body)
+                    .draft(request.is_draft)
+                    .send(),
+            )
+            .map_err(|err| ForgeError::Api(err.to_string()))?;
+
+        let number = PrNumber::new(created.number)
+            .map_err(|err| ForgeError::InvalidResponse(err.to_string()))?;
+        self.get_pull_request(repo, number)
+    }
+
+    fn update_pull_request(
+        &mut self,
+        repo: &RepoId,
+        number: PrNumber,
+        update: &UpdatePullRequest,
+    ) -> Result<PullRequest, ForgeError> {
+        let pulls = self.client.pulls(&repo.owner, &repo.name);
+        let builder = pulls.update(number.get());
+        let builder = match &update.title {
+            Some(title) => builder.title(title),
+            None => builder,
+        };
+        let builder = match &update.body {
+            Some(body) => builder.body(body),
+            None => builder,
+        };
+        let builder = match &update.base_ref {
+            Some(base_ref) => builder.base(base_ref),
+            None => builder,
+        };
+        let builder = match update.state {
+            Some(PullRequestState::Open) => builder.state(OctocrabUpdateState::Open),
+            Some(PullRequestState::Closed) => builder.state(OctocrabUpdateState::Closed),
+            Some(PullRequestState::Merged) | None => builder,
+        };
+
+        self.runtime
+            .block_on(builder.send())
+            .map_err(|err| ForgeError::Api(err.to_string()))?;
+
+        self.get_pull_request(repo, number)
+    }
+
+    fn add_comment(
+        &mut self,
+        repo: &RepoId,
+        number: PrNumber,
+        body: &str,
+    ) -> Result<IssueComment, ForgeError> {
+        let created = self
+            .runtime
+            .block_on(
+                self.client
+                    .issues(&repo.owner, &repo.name)
+                    .create_comment(number.get(), body),
+            )
+            .map_err(|err| ForgeError::Api(err.to_string()))?;
+
+        let created_at = created
+            .created_at
+            .to_rfc3339()
+            .parse::<Timestamp>()
+            .map_err(|err| ForgeError::InvalidResponse(err.to_string()))?;
+
+        Ok(IssueComment {
+            id: created.id.into_inner(),
+            author: created.user.login,
+            body: created.body.unwrap_or_default(),
+            created_at,
+        })
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct GetPullRequestVariables {
+    owner: String,
+    name: String,
+    number: i64,
+}
+
+#[derive(Debug, Serialize)]
+struct ListOpenPullRequestsVariables {
+    owner: String,
+    name: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct GetPullRequestData {
+    repository: Option<GetPullRequestRepository>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GetPullRequestRepository {
+    pull_request: Option<GqlPullRequest>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ListOpenPullRequestsData {
+    repository: Option<ListOpenPullRequestsRepository>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ListOpenPullRequestsRepository {
+    pull_requests: GqlConnection<GqlPullRequest>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GqlConnection<T> {
+    nodes: Vec<Option<T>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GqlPullRequest {
+    number: u64,
+    title: String,
+    body: String,
+    state: PullRequestState,
+    is_draft: bool,
+    head_ref_name: String,
+    head_ref_oid: String,
+    base_ref_name: String,
+    mergeable: MergeableState,
+    review_decision: Option<ReviewDecision>,
+    url: String,
+    comments: GqlConnection<GqlComment>,
+    review_threads: GqlConnection<GqlReviewThread>,
+    commits: GqlConnection<GqlCommitNode>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GqlComment {
+    database_id: Option<u64>,
+    body: String,
+    created_at: Timestamp,
+    author: Option<GqlActor>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GqlActor {
+    login: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GqlReviewThread {
+    id: String,
+    is_resolved: bool,
+    path: Option<String>,
+    line: Option<u32>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GqlCommitNode {
+    commit: GqlCommit,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GqlCommit {
+    status_check_rollup: Option<GqlStatusCheckRollup>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GqlStatusCheckRollup {
+    contexts: GqlConnection<GqlCheckContext>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GqlCheckContext {
+    #[serde(rename = "__typename")]
+    typename: String,
+    name: Option<String>,
+    conclusion: Option<CheckConclusion>,
+    details_url: Option<String>,
+}
+
+fn convert_gql_pull_request(
+    repo: &RepoId,
+    node: GqlPullRequest,
+) -> Result<PullRequest, ForgeError> {
+    let number =
+        PrNumber::new(node.number).map_err(|err| ForgeError::InvalidResponse(err.to_string()))?;
+
+    let comments = node
+        .comments
+        .nodes
+        .into_iter()
+        .flatten()
+        .map(|comment| IssueComment {
+            id: comment.database_id.unwrap_or(0),
+            author: comment
+                .author
+                .map_or_else(|| "ghost".to_owned(), |actor| actor.login),
+            body: comment.body,
+            created_at: comment.created_at,
+        })
+        .collect();
+
+    let review_threads = node
+        .review_threads
+        .nodes
+        .into_iter()
+        .flatten()
+        .map(|thread| ReviewThread {
+            id: thread.id,
+            is_resolved: thread.is_resolved,
+            path: thread.path,
+            line: thread.line,
+        })
+        .collect();
+
+    let checks = node
+        .commits
+        .nodes
+        .into_iter()
+        .flatten()
+        .filter_map(|commit_node| commit_node.commit.status_check_rollup)
+        .flat_map(|rollup| rollup.contexts.nodes.into_iter().flatten())
+        .filter(|context| context.typename == "CheckRun")
+        .filter_map(|context| {
+            context.name.map(|name| CheckRun {
+                name,
+                conclusion: context.conclusion.unwrap_or(CheckConclusion::Pending),
+                details_url: context.details_url,
+            })
+        })
+        .collect();
+
+    Ok(PullRequest {
+        repo: repo.clone(),
+        number,
+        title: node.title,
+        body: node.body,
+        state: node.state,
+        is_draft: node.is_draft,
+        head_ref: node.head_ref_name,
+        head_sha: node.head_ref_oid,
+        base_ref: node.base_ref_name,
+        mergeable: node.mergeable,
+        review_decision: node.review_decision,
+        html_url: node.url,
+        checks,
+        comments,
+        review_threads,
+    })
+}

@@ -1,0 +1,24 @@
+[package]
+name = "git-marshal-core"
+description = "Pure functional core and GitHub forge boundary for git-marshal and git-merge-train"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+comrak.workspace = true
+graphql_client.workspace = true
+jiff.workspace = true
+octocrab.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

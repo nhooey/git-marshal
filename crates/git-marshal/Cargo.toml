@@ -1,0 +1,15 @@
+[package]
+name = "git-marshal"
+description = "Pull request sync, rewrite, close, single-commit restacking, and status tooling"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+clap.workspace = true
+git-marshal-core.workspace = true
