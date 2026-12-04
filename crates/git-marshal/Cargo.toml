@@ -12,4 +12,13 @@ workspace = true
 
 [dependencies]
 clap.workspace = true
+comrak.workspace = true
 git-marshal-core.workspace = true
+gix.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

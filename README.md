@@ -28,6 +28,14 @@ Requirements:
 - **`journal`:** encodes and parses append-only JSONL journals with truncated-tail recovery at EOF and a thin `JournalFile` edge for durable appends and truncation.
 - **`forge`:** defines the immutable pull request domain types, the `Forge` effect trait (`&self` for reads, `&mut self` for writes), `FakeForge` for offline tests, and `forge::github::GitHubForge` backed by `octocrab` (REST) and `graphql_client` (typed GraphQL).
 
+## Pull request sync CLI (`git-marshal`)
+
+- **`git-marshal render`:** renders the pull request title and body from a commit range (unwrapped GFM paragraphs, pinned code links, trailers dropped by default, invisible `pr-body` SHA-256 marker and attribution footer appended) without touching GitHub.
+- **`git-marshal sync`:** creates or updates the open pull request so it mirrors its commits, enforces the single-commit policy unless an allowed `Multi-commit:` trailer is present, verifies read-back, and refuses to overwrite unfolded hand-edited text unless `--dropped-text-saved <file>` or `--force` is passed.
+- **`git-marshal check`:** compares the live pull request against the rendered commit range byte for byte without mutating GitHub.
+- **`git-marshal edit-body`:** performs optimistic-concurrency body updates against the live pull request, writing a `git merge-file` three-way merge when the live body diverged from `--base-file`.
+- **`git-marshal guard`:** evaluates PreToolUse hook JSON payloads on stdin to block hand-written `gh pr create --fill`, `gh pr edit --body`/`--title`, `gh api` mutations to `pulls`, and non-default `--base` retargets.
+
 ## Development
 
 Enter the development shell with `nix develop` (or `direnv`).
