@@ -598,6 +598,7 @@ dependencies = [
  "comrak",
  "git-marshal-core",
  "gix",
+ "jiff",
  "serde",
  "serde_json",
  "sha2",

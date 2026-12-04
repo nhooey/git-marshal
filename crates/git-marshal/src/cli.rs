@@ -4,21 +4,27 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand, ValueEnum};
-use git_marshal_core::forge::RepoId;
 use git_marshal_core::forge::github::GitHubForge;
+use git_marshal_core::forge::{Forge, RepoId};
 use git_marshal_core::stack::PrNumber;
+use jiff::Timestamp;
 
+use crate::activity::{
+    extract_pull_request_comments, format_timeline_text, merge_and_filter_timeline,
+};
 use crate::body::edit::{EditBodyOutcome, edit_body_optimistic};
 use crate::body::guard::{GuardMode, evaluate_hook_payload, mode_from_preferences};
 use crate::close::{CliCloseArchiveEdge, CloseOutcome, CloseRequest, execute_close};
 use crate::git::LocalRepo;
 use crate::rewrite::{CliRewriteEdge, RewriteOutcome, RewriteRequest, execute_rewrite};
+use crate::status::{StatusFormat, render_status};
 use crate::sync::footer::DEFAULT_ATTRIBUTION;
 use crate::sync::policy::{TrailerPolicy, single_commit_policy_from_preferences};
 use crate::sync::{
     CheckOutcome, CheckRequest, RenderOptions, SyncOutcome, SyncRequest, check_pull_request,
     render_commits, sync_pull_request,
 };
+use crate::watch::{format_event_line, poll_pull_request};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -125,6 +131,63 @@ enum Command {
         dry_run: bool,
     },
 
+    /// Render canonical pull request status lines, Markdown tables, or JSON.
+    Status {
+        /// Repository slug (`owner/name`; defaults to `origin`).
+        #[arg(long)]
+        repo: Option<String>,
+
+        /// Optional specific pull request number (defaults to all open PRs).
+        #[arg(long)]
+        pr: Option<u64>,
+
+        /// Output format.
+        #[arg(long, value_enum, default_value_t = StatusFormatArg::Markdown)]
+        format: StatusFormatArg,
+    },
+
+    /// Poll a pull request for check, comment, review-thread, and state changes.
+    Watch {
+        /// Repository slug (`owner/name`; defaults to `origin`).
+        #[arg(long)]
+        repo: Option<String>,
+
+        /// Pull request number.
+        #[arg(long)]
+        pr: u64,
+
+        /// Suppress initial baseline events (used when re-arming a monitor).
+        #[arg(long)]
+        quiet_initial: bool,
+
+        /// Seconds between polls.
+        #[arg(long, default_value_t = 30)]
+        interval: u64,
+
+        /// Maximum number of polls before exiting.
+        #[arg(long, default_value_t = 60)]
+        max_polls: usize,
+    },
+
+    /// Show a time-sorted repository activity timeline for one user since a timestamp.
+    Activity {
+        /// Repository slug (`owner/name`; defaults to `origin`).
+        #[arg(long)]
+        repo: Option<String>,
+
+        /// GitHub login to filter activity by.
+        #[arg(long)]
+        user: String,
+
+        /// RFC 3339 lower-bound timestamp (e.g. `2026-12-01T00:00:00Z`).
+        #[arg(long)]
+        since: String,
+
+        /// Emit JSON instead of plain text lines.
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Validate a PreToolUse hook JSON payload on stdin to block hand-written PR mutations.
     Guard {
         /// Explicit override for guard mode instead of reading preferences files.
@@ -193,6 +256,13 @@ enum GuardModeArg {
     Off,
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum StatusFormatArg {
+    Line,
+    Markdown,
+    Json,
+}
+
 /// Runs the CLI and returns a POSIX process exit code.
 #[must_use]
 pub fn run() -> i32 {
@@ -244,6 +314,20 @@ pub fn run() -> i32 {
             in_linked_stack,
             dry_run,
         ),
+        Command::Status { repo, pr, format } => run_status(repo.as_deref(), pr, format),
+        Command::Watch {
+            repo,
+            pr,
+            quiet_initial,
+            interval,
+            max_polls,
+        } => run_watch(repo.as_deref(), pr, quiet_initial, interval, max_polls),
+        Command::Activity {
+            repo,
+            user,
+            since,
+            json,
+        } => run_activity(repo.as_deref(), &user, &since, json),
         Command::Guard { mode } => run_guard(mode),
     }
 }
@@ -631,21 +715,12 @@ fn run_close(
     };
 
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let repo = match repo_arg {
-        Some(slug) => match RepoId::parse(slug) {
-            Ok(repo) => repo,
-            Err(err) => {
-                eprintln!("{err}");
-                return 2;
-            }
-        },
-        None => match LocalRepo::discover(&cwd).and_then(|local| local.origin_repo_id()) {
-            Ok(repo) => repo,
-            Err(err) => {
-                eprintln!("{err}");
-                return 2;
-            }
-        },
+    let repo = match resolve_repo_arg(repo_arg) {
+        Ok(repo) => repo,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return 2;
+        }
     };
 
     let mut forge = match build_github_forge() {
@@ -694,6 +769,156 @@ fn run_close(
     }
 }
 
+fn run_status(repo_arg: Option<&str>, pr_arg: Option<u64>, format: StatusFormatArg) -> i32 {
+    let repo = match resolve_repo_arg(repo_arg) {
+        Ok(repo) => repo,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return 2;
+        }
+    };
+    let forge = match build_github_forge() {
+        Ok(forge) => forge,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return 1;
+        }
+    };
+
+    let prs = match pr_arg {
+        Some(raw) => match PrNumber::new(raw) {
+            Ok(num) => match forge.get_pull_request(&repo, num) {
+                Ok(pr) => vec![pr],
+                Err(err) => {
+                    eprintln!("{err}");
+                    return 1;
+                }
+            },
+            Err(err) => {
+                eprintln!("{err}");
+                return 2;
+            }
+        },
+        None => match forge.list_open_pull_requests(&repo) {
+            Ok(list) => list,
+            Err(err) => {
+                eprintln!("{err}");
+                return 1;
+            }
+        },
+    };
+
+    let out_format = match format {
+        StatusFormatArg::Line => StatusFormat::Line,
+        StatusFormatArg::Markdown => StatusFormat::Markdown,
+        StatusFormatArg::Json => StatusFormat::Json,
+    };
+    println!("{}", render_status(&prs, out_format));
+    0
+}
+
+fn run_watch(
+    repo_arg: Option<&str>,
+    pr_raw: u64,
+    quiet_initial: bool,
+    interval: u64,
+    max_polls: usize,
+) -> i32 {
+    let repo = match resolve_repo_arg(repo_arg) {
+        Ok(repo) => repo,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return 2;
+        }
+    };
+    let number = match PrNumber::new(pr_raw) {
+        Ok(number) => number,
+        Err(err) => {
+            eprintln!("{err}");
+            return 2;
+        }
+    };
+    let forge = match build_github_forge() {
+        Ok(forge) => forge,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return 1;
+        }
+    };
+
+    match poll_pull_request(
+        &forge,
+        &repo,
+        number,
+        quiet_initial,
+        max_polls,
+        interval,
+        |event| {
+            println!("{}", format_event_line(event));
+        },
+    ) {
+        Ok(_) => 0,
+        Err(err) => {
+            eprintln!("{err}");
+            1
+        }
+    }
+}
+
+fn run_activity(repo_arg: Option<&str>, user: &str, since_raw: &str, as_json: bool) -> i32 {
+    let repo = match resolve_repo_arg(repo_arg) {
+        Ok(repo) => repo,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return 2;
+        }
+    };
+    let since: Timestamp = match since_raw.parse() {
+        Ok(ts) => ts,
+        Err(err) => {
+            eprintln!("invalid --since timestamp `{since_raw}`: {err}");
+            return 2;
+        }
+    };
+    let forge = match build_github_forge() {
+        Ok(forge) => forge,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return 1;
+        }
+    };
+
+    let prs = match forge.list_open_pull_requests(&repo) {
+        Ok(list) => list,
+        Err(err) => {
+            eprintln!("{err}");
+            return 1;
+        }
+    };
+
+    let timeline = merge_and_filter_timeline(extract_pull_request_comments(&prs), user, since);
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&timeline).unwrap_or_else(|_| "[]".to_owned())
+        );
+    } else {
+        println!("{}", format_timeline_text(&timeline));
+    }
+    0
+}
+
+fn resolve_repo_arg(repo_arg: Option<&str>) -> Result<RepoId, String> {
+    match repo_arg {
+        Some(slug) => RepoId::parse(slug).map_err(|err| err.to_string()),
+        None => {
+            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            LocalRepo::discover(&cwd)
+                .and_then(|local| local.origin_repo_id())
+                .map_err(|err| err.to_string())
+        }
+    }
+}
 fn run_guard(explicit_mode: Option<GuardModeArg>) -> i32 {
     let mut payload = String::new();
     if std::io::stdin().read_to_string(&mut payload).is_err() {
