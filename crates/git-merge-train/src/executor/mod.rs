@@ -1,0 +1,716 @@
+//! Single-elevation merge executor, pending merge UUID resumption, and
+//! clean-checkout post-merge fast-forward sync.
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use jiff::Timestamp;
+use thiserror::Error;
+
+use crate::journal::{TrainJournal, TrainJournalEvent, TrainJournalState};
+use crate::plan::model::{MergePlan, PrOutcome, PrRef, UnitKind};
+
+/// How a unit is merged on GitHub.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MergeMethod {
+    /// Standalone pull request landed with an explicit merge commit.
+    MergeCommit,
+    /// Top pull request of a linked GitHub stack (merges the stack asynchronously).
+    LinkedStackTop { stack_id: u64 },
+}
+
+/// One ordered landing step derived purely from a decided [`MergePlan`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LandingStep {
+    pub pull_request: PrRef,
+    pub expected_head_sha: String,
+    pub method: MergeMethod,
+}
+
+/// Pure decision for one [`LandingStep`] given replayed journal state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StepAction {
+    SkipAlreadyCompleted,
+    PollPending { merge_uuid: String },
+    VerifyAndMerge,
+}
+
+/// Outcome returned when submitting a merge to GitHub.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MergeSubmitResult {
+    MergedImmediately,
+    AsyncPending { merge_uuid: String },
+}
+
+/// Status returned when polling an asynchronous stack merge UUID.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingMergeStatus {
+    StillPending,
+    Merged,
+    Failed { detail: String },
+}
+
+/// Outcome of syncing one local checkout after merges land.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PostMergeSyncOutcome {
+    FastForwarded { branch: String, to_sha: String },
+    AlreadyUpToDate { branch: String },
+    SkippedNotOnDefaultBranch { current_branch: String },
+    SkippedDirtyWorkingTree,
+    SkippedNotFastForward,
+}
+
+/// Summary of one executed merge-train run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecutionSummary {
+    pub merged: Vec<PrRef>,
+    pub pending: Vec<(PrRef, String)>,
+    pub skipped: Vec<PrRef>,
+    pub post_merge_syncs: Vec<(String, PostMergeSyncOutcome)>,
+}
+
+/// Errors produced by the merge executor.
+#[derive(Debug, Error)]
+pub enum ExecutorError {
+    #[error("secretspec.toml not found in `{0}`; required for non-dry-run merge execution")]
+    MissingSecretSpec(String),
+    #[error("head SHA mismatch for {pull_request}: expected {expected}, live is {actual}")]
+    HeadShaMismatch {
+        pull_request: PrRef,
+        expected: String,
+        actual: String,
+    },
+    #[error("merge failed for {pull_request}: {detail}")]
+    MergeFailed { pull_request: PrRef, detail: String },
+    #[error("post-merge sync failed in {checkout}: {detail}")]
+    PostMergeSync { checkout: String, detail: String },
+    #[error("journal error: {0}")]
+    Journal(String),
+}
+
+/// Effect trait isolating GitHub merge calls, `secretspec` elevation, and git
+/// post-merge sync from the pure execution state machine.
+pub trait MergeExecutorEdge {
+    /// Reads the live head SHA of `pr` before submitting a merge.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecutorError`] on API failure.
+    fn live_head_sha(&self, pr: &PrRef) -> Result<String, ExecutorError>;
+
+    /// Submits a merge for `step` under elevated merge credentials.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecutorError::MergeFailed`] on failure.
+    fn submit_merge(&mut self, step: &LandingStep) -> Result<MergeSubmitResult, ExecutorError>;
+
+    /// Polls an asynchronous merge UUID previously recorded in the journal.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecutorError`] on API failure.
+    fn poll_pending_merge(
+        &self,
+        pr: &PrRef,
+        merge_uuid: &str,
+    ) -> Result<PendingMergeStatus, ExecutorError>;
+
+    /// Fetches `origin` and fast-forwards `default_branch` in `checkout` only
+    /// when the checkout is clean and on `default_branch`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecutorError::PostMergeSync`] if `git fetch` fails.
+    fn sync_checkout(
+        &mut self,
+        checkout: &Path,
+        default_branch: &str,
+    ) -> Result<PostMergeSyncOutcome, ExecutorError>;
+}
+
+/// Enforces the pre-test `secretspec.toml` workspace check when `dry_run` is
+/// false.
+///
+/// # Errors
+///
+/// Returns [`ExecutorError::MissingSecretSpec`] when `dry_run` is false and no
+/// `secretspec.toml` exists in `workspace_dir`.
+pub fn check_secretspec_preflight(
+    workspace_dir: &Path,
+    dry_run: bool,
+) -> Result<(), ExecutorError> {
+    if dry_run || workspace_dir.join("secretspec.toml").is_file() {
+        Ok(())
+    } else {
+        Err(ExecutorError::MissingSecretSpec(
+            workspace_dir.display().to_string(),
+        ))
+    }
+}
+
+/// Pure derivation of ordered [`LandingStep`]s from a decided [`MergePlan`].
+/// Linked stacks collapse to a single top-of-stack step; standalone PRs and
+/// unstacked chains emit one merge-commit step per `PrOutcome::Merges` PR.
+#[must_use]
+pub fn plan_landing_steps(decided: &MergePlan) -> Vec<LandingStep> {
+    let merging_prs: BTreeSet<&PrRef> = decided
+        .pull_requests
+        .iter()
+        .filter(|pr| pr.outcome == PrOutcome::Merges)
+        .map(|pr| &pr.pull_request)
+        .collect();
+
+    decided
+        .units
+        .iter()
+        .flat_map(|unit| match (unit.kind, unit.stack_id) {
+            (UnitKind::LinkedStack, Some(stack_id)) => {
+                let top_merging = unit
+                    .below_cut
+                    .iter()
+                    .rev()
+                    .find(|pr_ref| merging_prs.contains(pr_ref))
+                    .and_then(|pr_ref| {
+                        decided
+                            .pull_requests
+                            .iter()
+                            .find(|pr| &pr.pull_request == pr_ref)
+                    });
+                top_merging
+                    .map(|pr| LandingStep {
+                        pull_request: pr.pull_request.clone(),
+                        expected_head_sha: pr.head_commit.clone(),
+                        method: MergeMethod::LinkedStackTop { stack_id },
+                    })
+                    .into_iter()
+                    .collect::<Vec<_>>()
+            }
+            _ => unit
+                .below_cut
+                .iter()
+                .filter(|pr_ref| merging_prs.contains(pr_ref))
+                .filter_map(|pr_ref| {
+                    decided
+                        .pull_requests
+                        .iter()
+                        .find(|pr| &pr.pull_request == pr_ref)
+                })
+                .map(|pr| LandingStep {
+                    pull_request: pr.pull_request.clone(),
+                    expected_head_sha: pr.head_commit.clone(),
+                    method: MergeMethod::MergeCommit,
+                })
+                .collect::<Vec<_>>(),
+        })
+        .collect()
+}
+
+/// Pure classification of how `step` should be handled given `journal_state`,
+/// ensuring pending async merge UUIDs are polled rather than double-submitted.
+#[must_use]
+pub fn classify_step_action(step: &LandingStep, journal_state: &TrainJournalState) -> StepAction {
+    if journal_state
+        .completed_merges
+        .get(&step.pull_request)
+        .copied()
+        == Some(true)
+    {
+        return StepAction::SkipAlreadyCompleted;
+    }
+
+    if let Some(uuid) = journal_state.pending_merges.get(&step.pull_request) {
+        return StepAction::PollPending {
+            merge_uuid: uuid.clone(),
+        };
+    }
+
+    StepAction::VerifyAndMerge
+}
+
+/// Executes all planned landing steps against `edge`, recording pending and
+/// completed merges in `journal` and running clean-checkout post-merge sync on
+/// every repository that landed at least one PR.
+///
+/// # Errors
+///
+/// Returns [`ExecutorError`] on SHA mismatch, merge failure, or journal I/O
+/// failure.
+pub fn execute_merge_train<E: MergeExecutorEdge>(
+    decided: &MergePlan,
+    journal_state: &TrainJournalState,
+    journal: &mut TrainJournal,
+    edge: &mut E,
+    now: Timestamp,
+) -> Result<ExecutionSummary, ExecutorError> {
+    let steps = plan_landing_steps(decided);
+
+    let (merged, pending, skipped) = steps.iter().try_fold(
+        (Vec::new(), Vec::new(), Vec::new()),
+        |(merged, pending, skipped), step| match classify_step_action(step, journal_state) {
+            StepAction::SkipAlreadyCompleted => {
+                let next_skipped = skipped
+                    .into_iter()
+                    .chain(std::iter::once(step.pull_request.clone()))
+                    .collect();
+                Ok((merged, pending, next_skipped))
+            }
+            StepAction::PollPending { merge_uuid } => {
+                match edge.poll_pending_merge(&step.pull_request, &merge_uuid)? {
+                    PendingMergeStatus::Merged => {
+                        journal
+                            .append(&TrainJournalEvent::MergeCompleted {
+                                pull_request: step.pull_request.clone(),
+                                merge_uuid,
+                                merged: true,
+                                detail: None,
+                                recorded_at: now,
+                            })
+                            .map_err(|err| ExecutorError::Journal(err.to_string()))?;
+                        let next_merged = merged
+                            .into_iter()
+                            .chain(std::iter::once(step.pull_request.clone()))
+                            .collect();
+                        Ok((next_merged, pending, skipped))
+                    }
+                    PendingMergeStatus::StillPending => {
+                        let next_pending = pending
+                            .into_iter()
+                            .chain(std::iter::once((step.pull_request.clone(), merge_uuid)))
+                            .collect();
+                        Ok((merged, next_pending, skipped))
+                    }
+                    PendingMergeStatus::Failed { detail } => {
+                        journal
+                            .append(&TrainJournalEvent::MergeCompleted {
+                                pull_request: step.pull_request.clone(),
+                                merge_uuid,
+                                merged: false,
+                                detail: Some(detail.clone()),
+                                recorded_at: now,
+                            })
+                            .map_err(|err| ExecutorError::Journal(err.to_string()))?;
+                        Err(ExecutorError::MergeFailed {
+                            pull_request: step.pull_request.clone(),
+                            detail,
+                        })
+                    }
+                }
+            }
+            StepAction::VerifyAndMerge => {
+                let actual_sha = edge.live_head_sha(&step.pull_request)?;
+                if actual_sha != step.expected_head_sha {
+                    return Err(ExecutorError::HeadShaMismatch {
+                        pull_request: step.pull_request.clone(),
+                        expected: step.expected_head_sha.clone(),
+                        actual: actual_sha,
+                    });
+                }
+
+                match edge.submit_merge(step)? {
+                    MergeSubmitResult::MergedImmediately => {
+                        journal
+                            .append(&TrainJournalEvent::MergeCompleted {
+                                pull_request: step.pull_request.clone(),
+                                merge_uuid: "immediate".to_owned(),
+                                merged: true,
+                                detail: None,
+                                recorded_at: now,
+                            })
+                            .map_err(|err| ExecutorError::Journal(err.to_string()))?;
+                        let next_merged = merged
+                            .into_iter()
+                            .chain(std::iter::once(step.pull_request.clone()))
+                            .collect();
+                        Ok((next_merged, pending, skipped))
+                    }
+                    MergeSubmitResult::AsyncPending { merge_uuid } => {
+                        journal
+                            .append(&TrainJournalEvent::MergePending {
+                                pull_request: step.pull_request.clone(),
+                                merge_uuid: merge_uuid.clone(),
+                                recorded_at: now,
+                            })
+                            .map_err(|err| ExecutorError::Journal(err.to_string()))?;
+                        let next_pending = pending
+                            .into_iter()
+                            .chain(std::iter::once((step.pull_request.clone(), merge_uuid)))
+                            .collect();
+                        Ok((merged, next_pending, skipped))
+                    }
+                }
+            }
+        },
+    )?;
+
+    let merged_repos: BTreeSet<&str> = merged.iter().map(|pr| pr.repository.as_str()).collect();
+    let post_merge_syncs: Vec<(String, PostMergeSyncOutcome)> = decided
+        .repositories
+        .iter()
+        .filter(|repo| merged_repos.contains(repo.repository.as_str()))
+        .filter_map(|repo| {
+            let checkout = repo.checkout.as_deref()?;
+            let default_branch = repo.default_branch.as_deref()?;
+            Some((
+                repo.repository.clone(),
+                PathBuf::from(checkout),
+                default_branch,
+            ))
+        })
+        .map(|(repo_name, checkout, default_branch)| {
+            edge.sync_checkout(&checkout, default_branch)
+                .map(|outcome| (repo_name, outcome))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
+    Ok(ExecutionSummary {
+        merged,
+        pending,
+        skipped,
+        post_merge_syncs,
+    })
+}
+
+/// Fetches `origin` in `checkout` and fast-forwards `default_branch` to
+/// `origin/<default_branch>` ONLY when the checkout is clean and currently on
+/// `default_branch`, leaving dirty or diverged checkouts untouched.
+///
+/// # Errors
+///
+/// Returns [`ExecutorError::PostMergeSync`] if `git fetch` or status inspection
+/// fails.
+pub fn post_merge_sync_checkout(
+    checkout: &Path,
+    default_branch: &str,
+) -> Result<PostMergeSyncOutcome, ExecutorError> {
+    let checkout_label = checkout.display().to_string();
+    let _ = run_git(checkout, &["fetch", "origin", "--prune"]).map_err(|detail| {
+        ExecutorError::PostMergeSync {
+            checkout: checkout_label.clone(),
+            detail,
+        }
+    })?;
+
+    let current_branch = run_git(checkout, &["symbolic-ref", "--quiet", "--short", "HEAD"])
+        .map(|s| s.trim().to_owned())
+        .unwrap_or_else(|_| "HEAD".to_owned());
+
+    if current_branch != default_branch {
+        return Ok(PostMergeSyncOutcome::SkippedNotOnDefaultBranch { current_branch });
+    }
+
+    let status = run_git(checkout, &["status", "--porcelain"]).map_err(|detail| {
+        ExecutorError::PostMergeSync {
+            checkout: checkout_label.clone(),
+            detail,
+        }
+    })?;
+    if !status.trim().is_empty() {
+        return Ok(PostMergeSyncOutcome::SkippedDirtyWorkingTree);
+    }
+
+    let local_sha = run_git(checkout, &["rev-parse", "HEAD"])
+        .map(|s| s.trim().to_owned())
+        .map_err(|detail| ExecutorError::PostMergeSync {
+            checkout: checkout_label.clone(),
+            detail,
+        })?;
+    let remote_ref = format!("origin/{default_branch}");
+    let remote_sha = run_git(checkout, &["rev-parse", &remote_ref])
+        .map(|s| s.trim().to_owned())
+        .map_err(|detail| ExecutorError::PostMergeSync {
+            checkout: checkout_label.clone(),
+            detail,
+        })?;
+
+    if local_sha == remote_sha {
+        return Ok(PostMergeSyncOutcome::AlreadyUpToDate {
+            branch: default_branch.to_owned(),
+        });
+    }
+
+    let is_ancestor = Command::new("git")
+        .current_dir(checkout)
+        .args(["merge-base", "--is-ancestor", &local_sha, &remote_sha])
+        .status()
+        .is_ok_and(|s| s.success());
+    if !is_ancestor {
+        return Ok(PostMergeSyncOutcome::SkippedNotFastForward);
+    }
+
+    let _ = run_git(checkout, &["merge", "--ff-only", &remote_ref]).map_err(|detail| {
+        ExecutorError::PostMergeSync {
+            checkout: checkout_label,
+            detail,
+        }
+    })?;
+
+    Ok(PostMergeSyncOutcome::FastForwarded {
+        branch: default_branch.to_owned(),
+        to_sha: remote_sha,
+    })
+}
+
+fn run_git(dir: &Path, args: &[&str]) -> Result<String, String> {
+    let output = Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .map_err(|err| err.to_string())?;
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    } else {
+        Err(String::from_utf8_lossy(&output.stderr).trim().to_owned())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::journal::replay_events;
+    use crate::plan::model::{PlannedPr, PlannedRepo, PrState, StackInfo, Unit};
+
+    struct FakeEdge {
+        live_shas: std::collections::BTreeMap<PrRef, String>,
+        polled: std::collections::BTreeMap<String, PendingMergeStatus>,
+        submitted: Vec<PrRef>,
+    }
+
+    impl MergeExecutorEdge for FakeEdge {
+        fn live_head_sha(&self, pr: &PrRef) -> Result<String, ExecutorError> {
+            self.live_shas
+                .get(pr)
+                .cloned()
+                .ok_or_else(|| ExecutorError::MergeFailed {
+                    pull_request: pr.clone(),
+                    detail: "missing sha".to_owned(),
+                })
+        }
+
+        fn submit_merge(&mut self, step: &LandingStep) -> Result<MergeSubmitResult, ExecutorError> {
+            self.submitted.push(step.pull_request.clone());
+            Ok(MergeSubmitResult::MergedImmediately)
+        }
+
+        fn poll_pending_merge(
+            &self,
+            _pr: &PrRef,
+            merge_uuid: &str,
+        ) -> Result<PendingMergeStatus, ExecutorError> {
+            Ok(self
+                .polled
+                .get(merge_uuid)
+                .cloned()
+                .unwrap_or(PendingMergeStatus::StillPending))
+        }
+
+        fn sync_checkout(
+            &mut self,
+            _checkout: &Path,
+            default_branch: &str,
+        ) -> Result<PostMergeSyncOutcome, ExecutorError> {
+            Ok(PostMergeSyncOutcome::AlreadyUpToDate {
+                branch: default_branch.to_owned(),
+            })
+        }
+    }
+
+    #[test]
+    fn enforces_secretspec_preflight_only_when_not_dry_run()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        assert!(check_secretspec_preflight(dir.path(), true).is_ok());
+        assert!(matches!(
+            check_secretspec_preflight(dir.path(), false),
+            Err(ExecutorError::MissingSecretSpec(_))
+        ));
+        std::fs::write(
+            dir.path().join("secretspec.toml"),
+            "[profiles.pull-request-merge]\n",
+        )?;
+        assert!(check_secretspec_preflight(dir.path(), false).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn polls_pending_uuid_without_double_submitting_on_resumed_run()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let pr1 = PrRef::parse("nhooey/repo#1")?;
+        let pr2 = PrRef::parse("nhooey/repo#2")?;
+
+        let plan = MergePlan {
+            owner: "nhooey".to_owned(),
+            repositories: vec![PlannedRepo {
+                repository: "nhooey/repo".to_owned(),
+                default_branch: Some("master".to_owned()),
+                default_tip: Some("0000000".to_owned()),
+                checkout: None,
+                checkout_error: None,
+                units: vec![pr1.clone()],
+            }],
+            units: vec![Unit {
+                unit: pr1.clone(),
+                kind: UnitKind::LinkedStack,
+                repository: "nhooey/repo".to_owned(),
+                stack_id: Some(7),
+                pull_requests: vec![pr1.clone(), pr2.clone()],
+                cut_at: None,
+                below_cut: vec![pr1.clone(), pr2.clone()],
+            }],
+            edges: Vec::new(),
+            pull_requests: vec![
+                PlannedPr {
+                    pull_request: pr1.clone(),
+                    repository: "nhooey/repo".to_owned(),
+                    number: 1,
+                    title: "Bottom".to_owned(),
+                    state: PrState::Open,
+                    head_branch: "b1".to_owned(),
+                    head_commit: "111".to_owned(),
+                    base_branch: "master".to_owned(),
+                    stack: Some(StackInfo {
+                        id: 7,
+                        position: 1,
+                        size: 2,
+                    }),
+                    unit: Some(pr1.clone()),
+                    gates: Vec::new(),
+                    outcome: PrOutcome::Merges,
+                    waits_on: Vec::new(),
+                },
+                PlannedPr {
+                    pull_request: pr2.clone(),
+                    repository: "nhooey/repo".to_owned(),
+                    number: 2,
+                    title: "Top".to_owned(),
+                    state: PrState::Open,
+                    head_branch: "b2".to_owned(),
+                    head_commit: "222".to_owned(),
+                    base_branch: "b1".to_owned(),
+                    stack: Some(StackInfo {
+                        id: 7,
+                        position: 2,
+                        size: 2,
+                    }),
+                    unit: Some(pr1),
+                    gates: Vec::new(),
+                    outcome: PrOutcome::Merges,
+                    waits_on: Vec::new(),
+                },
+            ],
+            unlisted_pull_requests: Vec::new(),
+        };
+
+        let prior = replay_events(&[TrainJournalEvent::MergePending {
+            pull_request: pr2.clone(),
+            merge_uuid: "stack-uuid-42".to_owned(),
+            recorded_at: Timestamp::UNIX_EPOCH,
+        }]);
+
+        let mut journal = TrainJournal::new(dir.path().join("journal.jsonl"));
+        let mut edge = FakeEdge {
+            live_shas: [(pr2.clone(), "222".to_owned())].into_iter().collect(),
+            polled: [("stack-uuid-42".to_owned(), PendingMergeStatus::Merged)]
+                .into_iter()
+                .collect(),
+            submitted: Vec::new(),
+        };
+
+        let summary = execute_merge_train(
+            &plan,
+            &prior,
+            &mut journal,
+            &mut edge,
+            Timestamp::UNIX_EPOCH,
+        )?;
+        assert_eq!(summary.merged, vec![pr2]);
+        assert!(edge.submitted.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn fast_forwards_clean_default_branch_and_skips_dirty_checkout()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let bare = dir.path().join("remote.git");
+        let clone_a = dir.path().join("clone-a");
+        let clone_b = dir.path().join("clone-b");
+
+        let git = |cwd: &Path, args: &[&str]| -> Result<(), Box<dyn std::error::Error>> {
+            let status = Command::new("git")
+                .current_dir(cwd)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .args(args)
+                .status()?;
+            if !status.success() {
+                return Err(format!("git {args:?} failed").into());
+            }
+            Ok(())
+        };
+
+        git(
+            dir.path(),
+            &[
+                "init",
+                "--bare",
+                "-b",
+                "master",
+                &bare.display().to_string(),
+            ],
+        )?;
+        git(
+            dir.path(),
+            &[
+                "clone",
+                &bare.display().to_string(),
+                &clone_a.display().to_string(),
+            ],
+        )?;
+        std::fs::write(clone_a.join("f.txt"), "v1\n")?;
+        git(&clone_a, &["add", "f.txt"])?;
+        git(&clone_a, &["commit", "-m", "v1"])?;
+        git(&clone_a, &["push", "-u", "origin", "master"])?;
+
+        git(
+            dir.path(),
+            &[
+                "clone",
+                &bare.display().to_string(),
+                &clone_b.display().to_string(),
+            ],
+        )?;
+
+        // Advance remote from clone_a.
+        std::fs::write(clone_a.join("f.txt"), "v2\n")?;
+        git(&clone_a, &["add", "f.txt"])?;
+        git(&clone_a, &["commit", "-m", "v2"])?;
+        git(&clone_a, &["push", "origin", "master"])?;
+
+        // Clean clone_b on master fast-forwards cleanly.
+        let clean_outcome = post_merge_sync_checkout(&clone_b, "master")?;
+        assert!(matches!(
+            clean_outcome,
+            PostMergeSyncOutcome::FastForwarded { .. }
+        ));
+
+        // Advance remote again, but make clone_b dirty: must be skipped untouched.
+        std::fs::write(clone_a.join("f.txt"), "v3\n")?;
+        git(&clone_a, &["add", "f.txt"])?;
+        git(&clone_a, &["commit", "-m", "v3"])?;
+        git(&clone_a, &["push", "origin", "master"])?;
+        std::fs::write(clone_b.join("f.txt"), "dirty local edit\n")?;
+
+        let dirty_outcome = post_merge_sync_checkout(&clone_b, "master")?;
+        assert_eq!(dirty_outcome, PostMergeSyncOutcome::SkippedDirtyWorkingTree);
+        assert_eq!(
+            std::fs::read_to_string(clone_b.join("f.txt"))?,
+            "dirty local edit\n"
+        );
+        Ok(())
+    }
+}

@@ -4,10 +4,14 @@ use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand};
 
+use crate::executor::{check_secretspec_preflight, post_merge_sync_checkout};
 use crate::journal::TrainJournal;
 use crate::plan::conflicts::build_conflict_work_file;
 use crate::plan::model::{FactsDocument, MergePlan, TestResults};
 use crate::plan::{build_plan, decide_merges};
+use crate::test_runner::{
+    GitWorktreeWorkspace, TestRunnerConfig, TestRunnerError, run_plan_combined_tests,
+};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -55,6 +59,40 @@ enum Command {
         plan: Option<PathBuf>,
     },
 
+    /// Run throwaway-branch combined tests with conflict exclusion and bisection.
+    Test {
+        /// Path to the plan JSON document.
+        #[arg(long)]
+        plan: PathBuf,
+
+        /// Shell command run against each combined repository tree.
+        #[arg(long)]
+        test: String,
+
+        /// Maximum test invocations per repository during bisection.
+        #[arg(long, default_value_t = 8)]
+        max_tests: usize,
+
+        /// Skip the secretspec.toml preflight check (dry-run mode).
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Workspace directory containing secretspec.toml (defaults to cwd).
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+    },
+
+    /// Fetch origin and fast-forward a clean local default branch after merges land.
+    SyncCheckout {
+        /// Path to the local repository checkout.
+        #[arg(long)]
+        checkout: PathBuf,
+
+        /// Default branch name to fast-forward when clean and checked out.
+        #[arg(long)]
+        default_branch: String,
+    },
+
     /// Inspect or recover a resumable JSONL run journal.
     Journal {
         #[command(subcommand)]
@@ -91,6 +129,17 @@ pub fn run() -> i32 {
         Command::Plan { facts, journal } => run_plan(&facts, journal.as_deref()),
         Command::Decide { plan, results } => run_decide(&plan, &results),
         Command::Conflicts { results, plan } => run_conflicts(&results, plan.as_deref()),
+        Command::Test {
+            plan,
+            test,
+            max_tests,
+            dry_run,
+            workspace,
+        } => run_test(&plan, &test, max_tests, dry_run, workspace.as_deref()),
+        Command::SyncCheckout {
+            checkout,
+            default_branch,
+        } => run_sync_checkout(&checkout, &default_branch),
         Command::Journal { action } => match action {
             JournalCommand::Status { file } => run_journal_status(&file),
             JournalCommand::Recover { file } => run_journal_recover(&file),
@@ -177,6 +226,67 @@ fn run_conflicts(results_path: &Path, plan_path: Option<&Path>) -> i32 {
         Err(err) => {
             eprintln!("{err}");
             2
+        }
+    }
+}
+
+fn run_test(
+    plan_path: &Path,
+    test_command: &str,
+    max_tests: usize,
+    dry_run: bool,
+    workspace_dir: Option<&Path>,
+) -> i32 {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let check_dir = workspace_dir.unwrap_or(&cwd);
+    if let Err(err) = check_secretspec_preflight(check_dir, dry_run) {
+        eprintln!("{err}");
+        return 2;
+    }
+
+    let plan: MergePlan = match read_json(plan_path, "plan") {
+        Ok(doc) => doc,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return 2;
+        }
+    };
+
+    let config = TestRunnerConfig {
+        test_command: test_command.to_owned(),
+        max_tests,
+        caller_path: std::env::var("PATH").ok(),
+    };
+    let temp_root = std::env::temp_dir();
+
+    match run_plan_combined_tests(&plan, &config, |repo| {
+        let checkout = repo
+            .checkout
+            .as_deref()
+            .ok_or_else(|| TestRunnerError::MissingCheckout(repo.repository.clone()))?;
+        Ok(GitWorktreeWorkspace::new(
+            checkout,
+            &temp_root,
+            &repo.repository,
+        ))
+    }) {
+        Ok(results) => print_json(&results),
+        Err(err) => {
+            eprintln!("{err}");
+            1
+        }
+    }
+}
+
+fn run_sync_checkout(checkout: &Path, default_branch: &str) -> i32 {
+    match post_merge_sync_checkout(checkout, default_branch) {
+        Ok(outcome) => {
+            println!("{outcome:?}");
+            0
+        }
+        Err(err) => {
+            eprintln!("{err}");
+            1
         }
     }
 }
