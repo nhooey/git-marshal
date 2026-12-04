@@ -141,14 +141,17 @@ impl GitHubForge {
     /// Returns [`ForgeError::Api`] if the HTTP client or Tokio runtime fails to
     /// initialize.
     pub fn from_token(token: impl Into<String>) -> Result<Self, ForgeError> {
-        let client = Octocrab::builder()
-            .personal_token(token.into())
-            .build()
-            .map_err(|err| ForgeError::Api(err.to_string()))?;
         let runtime = RuntimeBuilder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|err| ForgeError::Api(err.to_string()))?;
+        let client = {
+            let _guard = runtime.enter();
+            Octocrab::builder()
+                .personal_token(token.into())
+                .build()
+                .map_err(|err| ForgeError::Api(err.to_string()))?
+        };
         Ok(Self { client, runtime })
     }
 
@@ -490,4 +493,20 @@ fn convert_gql_pull_request(
         comments,
         review_threads,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn from_token_succeeds_outside_tokio_runtime() -> Result<(), String> {
+        let handle = std::thread::spawn(|| GitHubForge::from_token("test-token"));
+        let forge = handle
+            .join()
+            .map_err(|_| "GitHubForge::from_token panicked on a non-Tokio thread".to_owned())?
+            .map_err(|err| err.to_string())?;
+        drop(forge);
+        Ok(())
+    }
 }
