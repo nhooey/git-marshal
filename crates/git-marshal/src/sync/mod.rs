@@ -1,0 +1,542 @@
+//! Commit-mirrored pull request rendering, drift checking, and syncing.
+
+pub mod fold;
+pub mod footer;
+pub mod plan;
+pub mod policy;
+
+use git_marshal_core::forge::{
+    CreatePullRequest, Forge, ForgeError, PullRequest, RepoId, UpdatePullRequest,
+};
+use git_marshal_core::gfm;
+use git_marshal_core::stack::PrNumber;
+use thiserror::Error;
+
+use crate::sync::plan::{
+    LiveBodyStatus, RenderedPr, SavedBodyBackup, SyncAction, classify_live_body,
+    format_drift_report, format_refusal, is_in_sync, plan_sync, save_command,
+};
+use crate::sync::policy::{
+    MultiCommitVerdict, RangeCommit, SingleCommitPolicy, TrailerPolicy, kept_trailers, lead_commit,
+    multi_commit_verdict, range_problems,
+};
+
+/// Options controlling how a commit range is rendered into a pull request title
+/// and body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenderOptions {
+    pub lead_prefix: Option<String>,
+    pub trailers: TrailerPolicy,
+    pub attribution: Option<String>,
+    pub verbatim: bool,
+}
+
+impl Default for RenderOptions {
+    fn default() -> Self {
+        Self {
+            lead_prefix: None,
+            trailers: TrailerPolicy::Drop,
+            attribution: Some(footer::DEFAULT_ATTRIBUTION.to_owned()),
+            verbatim: false,
+        }
+    }
+}
+
+/// Result of checking an open pull request against its commit range.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CheckOutcome {
+    InSync {
+        pr_number: PrNumber,
+        html_url: String,
+    },
+    Drifted {
+        pr_number: PrNumber,
+        status: LiveBodyStatus,
+        report: String,
+    },
+    NoOpenPullRequest {
+        head_ref: String,
+    },
+}
+
+/// Result of syncing a pull request against its commit range.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SyncOutcome {
+    Created {
+        pr_number: PrNumber,
+        html_url: String,
+    },
+    Synced {
+        pr_number: PrNumber,
+        html_url: String,
+        status: LiveBodyStatus,
+    },
+    AlreadyInSync {
+        pr_number: PrNumber,
+        html_url: String,
+    },
+    Refused {
+        pr_number: PrNumber,
+        status: LiveBodyStatus,
+        message: String,
+    },
+}
+
+/// Typed errors for `render`, `check`, and `sync`.
+#[derive(Debug, Error)]
+pub enum SyncError {
+    #[error("commit range is empty")]
+    EmptyRange,
+    #[error("refused commit range:\n{0}")]
+    InvalidRange(String),
+    #[error("{0}")]
+    SingleCommitRefused(String),
+    #[error("pull request did not read back as sent after sync")]
+    ReadBackMismatch,
+    #[error(transparent)]
+    Forge(#[from] ForgeError),
+}
+
+impl SyncError {
+    /// Canonical CLI exit code matching the contract in `02 Commit-mirrored pull request sync.md`.
+    #[must_use]
+    pub const fn exit_code(&self) -> i32 {
+        match self {
+            Self::ReadBackMismatch | Self::Forge(_) => 1,
+            Self::EmptyRange | Self::InvalidRange(_) => 2,
+            Self::SingleCommitRefused(_) => 4,
+        }
+    }
+}
+
+/// Validates a commit range and renders its pull request title and body.
+///
+/// # Errors
+///
+/// Returns [`SyncError::EmptyRange`], [`SyncError::InvalidRange`], or
+/// [`SyncError::SingleCommitRefused`].
+pub fn render_commits(
+    commits: &[RangeCommit],
+    repo: &RepoId,
+    base_branch: &str,
+    render_opts: &RenderOptions,
+    single_commit_policy: &SingleCommitPolicy,
+) -> Result<(RenderedPr, Vec<String>), SyncError> {
+    if commits.is_empty() {
+        return Err(SyncError::EmptyRange);
+    }
+
+    let problems = range_problems(commits);
+    if !problems.is_empty() {
+        return Err(SyncError::InvalidRange(problems.join("\n")));
+    }
+
+    let mut warnings = Vec::new();
+    match multi_commit_verdict(commits, single_commit_policy, base_branch) {
+        MultiCommitVerdict::Ok => {}
+        MultiCommitVerdict::Warn(warning) => warnings.push(warning),
+        MultiCommitVerdict::Refuse(message) => return Err(SyncError::SingleCommitRefused(message)),
+    }
+
+    let lead =
+        lead_commit(commits, render_opts.lead_prefix.as_deref()).ok_or(SyncError::EmptyRange)?;
+    let head = commits.last().ok_or(SyncError::EmptyRange)?;
+
+    let body_section = lead
+        .body
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(|text| {
+            let processed = if render_opts.verbatim {
+                text.to_owned()
+            } else {
+                gfm::unwrap_paragraphs(text)
+            };
+            gfm::linkify_code_references(&processed, repo, &lead.sha)
+                .trim()
+                .to_owned()
+        });
+
+    let trailer_lines = kept_trailers(commits, render_opts.trailers);
+    let trailer_section = (!trailer_lines.is_empty()).then(|| trailer_lines.join("\n"));
+
+    let above = match (body_section, trailer_section) {
+        (Some(body), Some(trailers)) => format!("{body}\n\n{trailers}"),
+        (Some(body), None) => body,
+        (None, Some(trailers)) => trailers,
+        (None, None) => String::new(),
+    };
+
+    let full_body = footer::assemble(&above, &head.sha, render_opts.attribution.as_deref());
+
+    Ok((
+        RenderedPr {
+            title: lead.subject.clone(),
+            body: full_body,
+        },
+        warnings,
+    ))
+}
+
+/// Inputs for [`check_pull_request`].
+#[derive(Debug, Clone)]
+pub struct CheckRequest<'a> {
+    pub repo: &'a RepoId,
+    pub head_ref: &'a str,
+    pub base_ref: &'a str,
+    pub explicit_pr: Option<PrNumber>,
+    pub commits: &'a [RangeCommit],
+    pub render_opts: &'a RenderOptions,
+    pub single_commit_policy: &'a SingleCommitPolicy,
+}
+
+/// Checks an open pull request against the rendered commit range without
+/// mutating the forge.
+///
+/// # Errors
+///
+/// Returns [`SyncError`] on invalid commit range, policy refusal, or forge
+/// read failure.
+pub fn check_pull_request<F: Forge>(
+    forge: &F,
+    request: &CheckRequest<'_>,
+) -> Result<(CheckOutcome, Vec<String>), SyncError> {
+    let (rendered, warnings) = render_commits(
+        request.commits,
+        request.repo,
+        request.base_ref,
+        request.render_opts,
+        request.single_commit_policy,
+    )?;
+
+    let live_pr = resolve_target_pr(forge, request.repo, request.head_ref, request.explicit_pr)?;
+    let Some(pr) = live_pr else {
+        return Ok((
+            CheckOutcome::NoOpenPullRequest {
+                head_ref: request.head_ref.to_owned(),
+            },
+            warnings,
+        ));
+    };
+
+    let live = RenderedPr {
+        title: pr.title.clone(),
+        body: pr.body.clone(),
+    };
+
+    if is_in_sync(&live, &rendered) {
+        return Ok((
+            CheckOutcome::InSync {
+                pr_number: pr.number,
+                html_url: pr.html_url,
+            },
+            warnings,
+        ));
+    }
+
+    let status = classify_live_body(&live.body, request.commits, &rendered.body);
+    let label = format!("{} {}", request.repo, pr.number);
+    let save_cmd = save_command(request.repo, pr.number);
+    let report = format_drift_report(&label, &live, &rendered, status, &save_cmd);
+
+    Ok((
+        CheckOutcome::Drifted {
+            pr_number: pr.number,
+            status,
+            report,
+        },
+        warnings,
+    ))
+}
+
+/// Inputs for [`sync_pull_request`].
+#[derive(Debug, Clone)]
+pub struct SyncRequest<'a> {
+    pub repo: &'a RepoId,
+    pub head_ref: &'a str,
+    pub base_ref: &'a str,
+    pub explicit_pr: Option<PrNumber>,
+    pub commits: &'a [RangeCommit],
+    pub render_opts: &'a RenderOptions,
+    pub single_commit_policy: &'a SingleCommitPolicy,
+    pub draft: bool,
+    pub saved_backup_path: Option<&'a str>,
+    pub saved_backup_text: Option<&'a str>,
+    pub force: bool,
+}
+
+/// Renders the commit range and creates or updates the pull request on `forge`,
+/// verifying read-back after mutation.
+///
+/// # Errors
+///
+/// Returns [`SyncError`] on invalid commit range, policy refusal, read-back
+/// mismatch, or forge API failure.
+pub fn sync_pull_request<F: Forge>(
+    forge: &mut F,
+    request: &SyncRequest<'_>,
+) -> Result<(SyncOutcome, Vec<String>), SyncError> {
+    let (rendered, warnings) = render_commits(
+        request.commits,
+        request.repo,
+        request.base_ref,
+        request.render_opts,
+        request.single_commit_policy,
+    )?;
+
+    let existing = resolve_target_pr(forge, request.repo, request.head_ref, request.explicit_pr)?;
+    let live_snapshot = existing.as_ref().map(|pr| RenderedPr {
+        title: pr.title.clone(),
+        body: pr.body.clone(),
+    });
+
+    let backup = match (
+        &existing,
+        request.saved_backup_path,
+        request.saved_backup_text,
+    ) {
+        (Some(pr), Some(path), Some(text)) => Some(SavedBodyBackup {
+            path: path.to_owned(),
+            text: text.to_owned(),
+            number: pr.number,
+        }),
+        _ => None,
+    };
+
+    let action = plan_sync(
+        live_snapshot.as_ref(),
+        &rendered,
+        request.commits,
+        backup.as_ref(),
+        request.force,
+    );
+
+    match action {
+        SyncAction::Create => {
+            let created = forge.create_pull_request(
+                request.repo,
+                &CreatePullRequest {
+                    title: rendered.title.clone(),
+                    body: rendered.body.clone(),
+                    head_ref: request.head_ref.to_owned(),
+                    base_ref: request.base_ref.to_owned(),
+                    is_draft: request.draft,
+                },
+            )?;
+            verify_read_back(forge, request.repo, created.number, &rendered)?;
+            Ok((
+                SyncOutcome::Created {
+                    pr_number: created.number,
+                    html_url: created.html_url,
+                },
+                warnings,
+            ))
+        }
+        SyncAction::None => {
+            let pr = existing.ok_or(SyncError::ReadBackMismatch)?;
+            Ok((
+                SyncOutcome::AlreadyInSync {
+                    pr_number: pr.number,
+                    html_url: pr.html_url,
+                },
+                warnings,
+            ))
+        }
+        SyncAction::Patch(status) => {
+            let pr = existing.ok_or(SyncError::ReadBackMismatch)?;
+            let updated = forge.update_pull_request(
+                request.repo,
+                pr.number,
+                &UpdatePullRequest {
+                    title: Some(rendered.title.clone()),
+                    body: Some(rendered.body.clone()),
+                    ..UpdatePullRequest::default()
+                },
+            )?;
+            verify_read_back(forge, request.repo, updated.number, &rendered)?;
+            Ok((
+                SyncOutcome::Synced {
+                    pr_number: updated.number,
+                    html_url: updated.html_url,
+                    status,
+                },
+                warnings,
+            ))
+        }
+        SyncAction::Refuse(status) => {
+            let pr = existing.ok_or(SyncError::ReadBackMismatch)?;
+            let live = live_snapshot.ok_or(SyncError::ReadBackMismatch)?;
+            let label = format!("{} {}", request.repo, pr.number);
+            let save_cmd = save_command(request.repo, pr.number);
+            let message = format_refusal(
+                &label,
+                &live,
+                &rendered,
+                status,
+                &save_cmd,
+                request.saved_backup_path,
+            );
+            Ok((
+                SyncOutcome::Refused {
+                    pr_number: pr.number,
+                    status,
+                    message,
+                },
+                warnings,
+            ))
+        }
+    }
+}
+
+fn resolve_target_pr<F: Forge>(
+    forge: &F,
+    repo: &RepoId,
+    head_ref: &str,
+    explicit_pr: Option<PrNumber>,
+) -> Result<Option<PullRequest>, ForgeError> {
+    match explicit_pr {
+        Some(number) => forge.get_pull_request(repo, number).map(Some),
+        None => {
+            let open = forge.list_open_pull_requests(repo)?;
+            Ok(open.into_iter().find(|pr| pr.head_ref == head_ref))
+        }
+    }
+}
+
+fn verify_read_back<F: Forge>(
+    forge: &F,
+    repo: &RepoId,
+    number: PrNumber,
+    expected: &RenderedPr,
+) -> Result<(), SyncError> {
+    let fetched = forge.get_pull_request(repo, number)?;
+    let live = RenderedPr {
+        title: fetched.title,
+        body: fetched.body,
+    };
+    if is_in_sync(&live, expected) {
+        Ok(())
+    } else {
+        Err(SyncError::ReadBackMismatch)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use git_marshal_core::forge::FakeForge;
+
+    fn one_commit(sha: &str, subject: &str, body: &str) -> RangeCommit {
+        RangeCommit {
+            sha: sha.to_owned(),
+            parents: vec!["0000000".to_owned()],
+            subject: subject.to_owned(),
+            body: Some(body.to_owned()),
+            raw_body: body.to_owned(),
+            trailers: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn sync_creates_then_reports_in_sync_then_refuses_hand_edit()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let repo = RepoId::parse("nhooey/git-marshal")?;
+        let mut forge = FakeForge::new();
+        let commits = vec![one_commit(
+            "abcdef1234567",
+            "Add sync subcommand",
+            "Explain sync in\n`crates/git-marshal/src/sync/mod.rs:1`.",
+        )];
+        let opts = RenderOptions::default();
+        let policy = SingleCommitPolicy::default();
+
+        let (created, _) = sync_pull_request(
+            &mut forge,
+            &SyncRequest {
+                repo: &repo,
+                head_ref: "add-sync",
+                base_ref: "master",
+                explicit_pr: None,
+                commits: &commits,
+                render_opts: &opts,
+                single_commit_policy: &policy,
+                draft: false,
+                saved_backup_path: None,
+                saved_backup_text: None,
+                force: false,
+            },
+        )?;
+        let SyncOutcome::Created { pr_number, .. } = created else {
+            return Err(format!("expected Created, got {created:?}").into());
+        };
+
+        let (check_ok, _) = check_pull_request(
+            &forge,
+            &CheckRequest {
+                repo: &repo,
+                head_ref: "add-sync",
+                base_ref: "master",
+                explicit_pr: Some(pr_number),
+                commits: &commits,
+                render_opts: &opts,
+                single_commit_policy: &policy,
+            },
+        )?;
+        assert!(matches!(check_ok, CheckOutcome::InSync { .. }));
+
+        // Simulate someone editing the PR body directly on GitHub.
+        forge.update_pull_request(
+            &repo,
+            pr_number,
+            &UpdatePullRequest {
+                body: Some("Unfolded note added in browser.".to_owned()),
+                ..UpdatePullRequest::default()
+            },
+        )?;
+
+        let (refused, _) = sync_pull_request(
+            &mut forge,
+            &SyncRequest {
+                repo: &repo,
+                head_ref: "add-sync",
+                base_ref: "master",
+                explicit_pr: Some(pr_number),
+                commits: &commits,
+                render_opts: &opts,
+                single_commit_policy: &policy,
+                draft: false,
+                saved_backup_path: None,
+                saved_backup_text: None,
+                force: false,
+            },
+        )?;
+        assert!(matches!(refused, SyncOutcome::Refused { .. }));
+
+        // With --dropped-text-saved holding the live body, sync succeeds.
+        let (synced, _) = sync_pull_request(
+            &mut forge,
+            &SyncRequest {
+                repo: &repo,
+                head_ref: "add-sync",
+                base_ref: "master",
+                explicit_pr: Some(pr_number),
+                commits: &commits,
+                render_opts: &opts,
+                single_commit_policy: &policy,
+                draft: false,
+                saved_backup_path: Some("backup.txt"),
+                saved_backup_text: Some("Unfolded note added in browser."),
+                force: false,
+            },
+        )?;
+        assert!(matches!(
+            synced,
+            SyncOutcome::Synced {
+                status: LiveBodyStatus::Saved,
+                ..
+            }
+        ));
+        Ok(())
+    }
+}

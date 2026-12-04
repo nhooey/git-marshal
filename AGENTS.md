@@ -13,6 +13,10 @@ This repository is a Cargo workspace with three crates: `git-marshal-core` (libr
   - `src/forge/mod.rs`: forge domain types, `Forge` effect trait (`&self` reads, `&mut self` acts), and in-memory `FakeForge`.
   - `src/forge/github.rs`: `GitHubForge` implementing `Forge` over `octocrab` REST and `graphql_client` typed GraphQL.
 - **`crates/git-marshal`:** CLI binary for pull request and stack workflows.
+  - `src/sync/`: pure commit-mirrored PR rendering, `pr-body` SHA-256 footer markers, `comrak` AST fold checking, single-commit policy, drift reporting, and sync planning.
+  - `src/body/`: optimistic-concurrency `edit-body` (`git merge-file` fallback) and pure PreToolUse `guard` shell analyzer.
+  - `src/git.rs`: read-only `gix` repository discovery and commit-range reader.
+  - `src/cli.rs`: `clap` subcommands (`render`, `sync`, `check`, `edit-body`, `guard`).
 - **`crates/git-merge-train`:** CLI binary for multi-repository merge trains.
 - **`skills-devshell/`:** isolated sub-flake invoked at runtime by the root dev shell to reconcile `.agents/skills/` without adding skill source inputs to the root `flake.lock`.
 
