@@ -19,7 +19,6 @@ pub fn missing_from_render(live: &str, rendered: &str) -> Vec<String> {
     let held = extract_document_blocks(rendered);
     let live_blocks = extract_own_live_blocks(live);
 
-    let mut seen = BTreeSet::new();
     live_blocks
         .into_iter()
         .filter(|block| {
@@ -27,7 +26,10 @@ pub fn missing_from_render(live: &str, rendered: &str) -> Vec<String> {
                 .iter()
                 .any(|candidate| candidate.contains(block.as_str()))
         })
-        .filter(|block| seen.insert(block.clone()))
+        .scan(BTreeSet::new(), |seen, block| {
+            Some(seen.insert(block.clone()).then_some(block))
+        })
+        .flatten()
         .collect()
 }
 
@@ -73,25 +75,20 @@ fn gfm_options() -> Options<'static> {
 }
 
 fn collect_normalized_blocks<'a>(top_nodes: Vec<&'a AstNode<'a>>) -> Vec<String> {
-    let mut blocks = Vec::new();
-    for node in top_nodes {
-        collect_blocks_recursive(node, &mut blocks);
-    }
-    blocks
+    top_nodes
+        .into_iter()
+        .flat_map(collect_blocks_recursive)
+        .collect()
 }
 
-fn collect_blocks_recursive<'a>(node: &'a AstNode<'a>, out: &mut Vec<String>) {
-    let extracted = block_text(node);
-    if let Some(raw) = extracted {
-        let normalized = normalize_whitespace(&raw);
-        if !normalized.is_empty() {
-            out.push(normalized);
-        }
-    }
+fn collect_blocks_recursive<'a>(node: &'a AstNode<'a>) -> Vec<String> {
+    let own = block_text(node)
+        .map(|raw| normalize_whitespace(&raw))
+        .filter(|normalized| !normalized.is_empty());
 
-    for child in node.children() {
-        collect_blocks_recursive(child, out);
-    }
+    own.into_iter()
+        .chain(node.children().flat_map(collect_blocks_recursive))
+        .collect()
 }
 
 fn block_text<'a>(node: &'a AstNode<'a>) -> Option<String> {
@@ -116,33 +113,21 @@ fn block_text<'a>(node: &'a AstNode<'a>) -> Option<String> {
 /// as their link text).
 #[must_use]
 pub fn plain_text<'a>(node: &'a AstNode<'a>) -> String {
-    let mut out = String::new();
-    collect_plain_text(node, &mut out);
-    out
-}
-
-fn collect_plain_text<'a>(node: &'a AstNode<'a>, out: &mut String) {
     let value = &node.data.borrow().value;
     if let NodeValue::Text(text) = value {
-        out.push_str(text);
-        return;
+        return text.clone();
     }
     if let NodeValue::Code(code) = value {
-        out.push_str(&code.literal);
-        return;
+        return code.literal.clone();
     }
     if matches!(value, NodeValue::SoftBreak | NodeValue::LineBreak) {
-        out.push(' ');
-        return;
+        return " ".to_owned();
     }
     if let NodeValue::HtmlInline(raw) = value {
-        out.push_str(raw);
-        return;
+        return raw.clone();
     }
 
-    for child in node.children() {
-        collect_plain_text(child, out);
-    }
+    node.children().map(plain_text).collect()
 }
 
 fn without_generated_sections<'a>(blocks: Vec<&'a AstNode<'a>>) -> Vec<&'a AstNode<'a>> {

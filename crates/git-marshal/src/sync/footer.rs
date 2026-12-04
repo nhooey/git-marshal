@@ -69,16 +69,16 @@ pub fn assemble(above: &str, head_sha: &str, attribution: Option<&str>) -> Strin
 #[must_use]
 pub fn parse(body: &str) -> Option<ParsedMarker> {
     let normalized = body.replace("\r\n", "\n");
-    let mut offset = 0usize;
-    let mut last_found: Option<(usize, String, String)> = None;
-
-    for raw_line in normalized.split_inclusive('\n') {
-        let line = raw_line.strip_suffix('\n').unwrap_or(raw_line);
-        if let Some((head_sha, digest)) = parse_marker_line(line) {
-            last_found = Some((offset, head_sha, digest));
-        }
-        offset += raw_line.len();
-    }
+    let (_, last_found) =
+        normalized
+            .split_inclusive('\n')
+            .fold((0usize, None), |(offset, found), raw_line| {
+                let line = raw_line.strip_suffix('\n').unwrap_or(raw_line);
+                let next_found = parse_marker_line(line)
+                    .map(|(head_sha, digest)| (offset, head_sha, digest))
+                    .or(found);
+                (offset + raw_line.len(), next_found)
+            });
 
     last_found.map(|(start, head_sha, digest)| ParsedMarker {
         above: normalized[..start].trim_end().to_owned(),

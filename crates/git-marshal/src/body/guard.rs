@@ -136,25 +136,20 @@ fn inspect_simple_command(
     }
 }
 
-fn strip_env_and_wrappers(words: &[String]) -> Vec<String> {
-    let mut idx = 0usize;
-    while idx < words.len() {
-        let word = &words[idx];
-        if is_env_assignment(word) {
-            idx += 1;
-            continue;
+fn strip_env_and_wrappers(words: &[String]) -> &[String] {
+    match words.split_first() {
+        Some((first, rest)) if is_env_assignment(first) => strip_env_and_wrappers(rest),
+        Some((first, rest))
+            if WRAPPER_PREFIXES.contains(&first.rsplit('/').next().unwrap_or(first)) =>
+        {
+            let after_flags = rest
+                .iter()
+                .position(|word| !word.starts_with('-'))
+                .map_or(&rest[rest.len()..], |idx| &rest[idx..]);
+            strip_env_and_wrappers(after_flags)
         }
-        let bin = word.rsplit('/').next().unwrap_or(word);
-        if WRAPPER_PREFIXES.contains(&bin) {
-            idx += 1;
-            while idx < words.len() && words[idx].starts_with('-') {
-                idx += 1;
-            }
-            continue;
-        }
-        break;
+        _ => words,
     }
-    words[idx..].to_vec()
 }
 
 fn is_env_assignment(word: &str) -> bool {
@@ -189,13 +184,9 @@ fn inspect_gh_pr(
     args: &[String],
     default_branch: Option<&str>,
 ) -> Option<GuardViolation> {
-    let mut idx = 0usize;
-    let mut base_value: Option<String> = None;
-
-    while idx < args.len() {
-        let arg = args[idx].as_str();
-        if matches!(
-            arg,
+    let writes_body_or_title = args.iter().any(|arg| {
+        matches!(
+            arg.as_str(),
             "-b" | "--body"
                 | "-F"
                 | "--body-file"
@@ -208,117 +199,132 @@ fn inspect_gh_pr(
         ) || arg.starts_with("--body=")
             || arg.starts_with("--body-file=")
             || arg.starts_with("--title=")
-        {
-            return Some(GuardViolation::DirectTitleOrBody {
-                command: format!("gh pr {subcommand}"),
-            });
-        }
+    });
 
-        if subcommand == "edit" {
-            if arg == "-B" || arg == "--base" {
-                if let Some(val) = args.get(idx + 1) {
-                    base_value = Some(val.clone());
-                }
-                idx += 2;
-                continue;
-            }
-            if let Some(val) = arg.strip_prefix("--base=") {
-                base_value = Some(val.to_owned());
-            }
-        }
-
-        idx += 1;
-    }
-
-    if let Some(base) = base_value
-        && !is_default_branch(&base, default_branch)
-    {
-        return Some(GuardViolation::NonDefaultBaseRetarget {
-            command: "gh pr edit".to_owned(),
-            base,
+    if writes_body_or_title {
+        return Some(GuardViolation::DirectTitleOrBody {
+            command: format!("gh pr {subcommand}"),
         });
     }
 
-    None
+    if subcommand != "edit" {
+        return None;
+    }
+
+    let base_value = args
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, arg)| {
+            if arg == "-B" || arg == "--base" {
+                args.get(idx + 1).cloned()
+            } else {
+                arg.strip_prefix("--base=").map(str::to_owned)
+            }
+        })
+        .next_back();
+
+    base_value
+        .filter(|base| !is_default_branch(base, default_branch))
+        .map(|base| GuardViolation::NonDefaultBaseRetarget {
+            command: "gh pr edit".to_owned(),
+            base,
+        })
+}
+
+#[derive(Default)]
+struct GhApiCall {
+    method: Option<String>,
+    has_input: bool,
+    fields: Vec<(String, String)>,
+    endpoint: Option<String>,
+}
+
+fn parse_gh_api(args: &[String], acc: GhApiCall) -> GhApiCall {
+    let Some((first, rest)) = args.split_first() else {
+        return acc;
+    };
+    let arg = first.as_str();
+    match arg {
+        "-X" | "--method" => match rest.split_first() {
+            Some((val, tail)) => parse_gh_api(
+                tail,
+                GhApiCall {
+                    method: Some(val.to_ascii_uppercase()),
+                    ..acc
+                },
+            ),
+            None => acc,
+        },
+        "--input" => parse_gh_api(
+            rest.get(1..).unwrap_or(&[]),
+            GhApiCall {
+                has_input: true,
+                ..acc
+            },
+        ),
+        "-f" | "--raw-field" | "-F" | "--field" => match rest.split_first() {
+            Some((raw, tail)) => {
+                let fields = match raw.split_once('=') {
+                    Some((k, v)) => acc
+                        .fields
+                        .into_iter()
+                        .chain(std::iter::once((k.to_owned(), v.to_owned())))
+                        .collect(),
+                    None => acc.fields,
+                };
+                parse_gh_api(tail, GhApiCall { fields, ..acc })
+            }
+            None => acc,
+        },
+        "-H" | "--header" | "-q" | "--jq" | "-p" | "--preview" | "-t" | "--template"
+        | "--cache" | "--hostname" => parse_gh_api(rest.get(1..).unwrap_or(&[]), acc),
+        _ if arg.starts_with("--method=") => parse_gh_api(
+            rest,
+            GhApiCall {
+                method: arg.strip_prefix("--method=").map(str::to_ascii_uppercase),
+                ..acc
+            },
+        ),
+        _ if arg.starts_with("--input=") => parse_gh_api(
+            rest,
+            GhApiCall {
+                has_input: true,
+                ..acc
+            },
+        ),
+        _ if arg.starts_with("--raw-field=") || arg.starts_with("--field=") => {
+            let fields = arg
+                .strip_prefix("--raw-field=")
+                .or_else(|| arg.strip_prefix("--field="))
+                .and_then(|raw| raw.split_once('='))
+                .map_or(acc.fields.clone(), |(k, v)| {
+                    acc.fields
+                        .into_iter()
+                        .chain(std::iter::once((k.to_owned(), v.to_owned())))
+                        .collect()
+                });
+            parse_gh_api(rest, GhApiCall { fields, ..acc })
+        }
+        _ if !arg.starts_with('-') && acc.endpoint.is_none() => parse_gh_api(
+            rest,
+            GhApiCall {
+                endpoint: Some(arg.to_owned()),
+                ..acc
+            },
+        ),
+        _ => parse_gh_api(rest, acc),
+    }
 }
 
 fn inspect_gh_api(args: &[String], default_branch: Option<&str>) -> Option<GuardViolation> {
-    let mut method: Option<String> = None;
-    let mut has_input = false;
-    let mut fields: Vec<(String, String)> = Vec::new();
-    let mut endpoint: Option<String> = None;
-
-    let mut idx = 0usize;
-    while idx < args.len() {
-        let arg = args[idx].as_str();
-        if arg == "-X" || arg == "--method" {
-            if let Some(val) = args.get(idx + 1) {
-                method = Some(val.to_ascii_uppercase());
-            }
-            idx += 2;
-            continue;
-        }
-        if let Some(val) = arg.strip_prefix("--method=") {
-            method = Some(val.to_ascii_uppercase());
-            idx += 1;
-            continue;
-        }
-        if arg == "--input" {
-            has_input = true;
-            idx += 2;
-            continue;
-        }
-        if arg.starts_with("--input=") {
-            has_input = true;
-            idx += 1;
-            continue;
-        }
-        if arg == "-f" || arg == "--raw-field" || arg == "-F" || arg == "--field" {
-            if let Some(raw) = args.get(idx + 1)
-                && let Some((k, v)) = raw.split_once('=')
-            {
-                fields.push((k.to_owned(), v.to_owned()));
-            }
-            idx += 2;
-            continue;
-        }
-        if let Some(raw) = arg
-            .strip_prefix("--raw-field=")
-            .or_else(|| arg.strip_prefix("--field="))
-            && let Some((k, v)) = raw.split_once('=')
-        {
-            fields.push((k.to_owned(), v.to_owned()));
-            idx += 1;
-            continue;
-        }
-        if matches!(
-            arg,
-            "-H" | "--header"
-                | "-q"
-                | "--jq"
-                | "-p"
-                | "--preview"
-                | "-t"
-                | "--template"
-                | "--cache"
-                | "--hostname"
-        ) {
-            idx += 2;
-            continue;
-        }
-        if !arg.starts_with('-') && endpoint.is_none() {
-            endpoint = Some(arg.to_owned());
-        }
-        idx += 1;
-    }
-
-    let path = endpoint?;
+    let parsed = parse_gh_api(args, GhApiCall::default());
+    let path = parsed.endpoint?;
     if !is_pulls_endpoint(&path) {
         return None;
     }
 
-    let effective_method = method.unwrap_or_else(|| {
-        if has_input || !fields.is_empty() {
+    let effective_method = parsed.method.unwrap_or_else(|| {
+        if parsed.has_input || !parsed.fields.is_empty() {
             "POST".to_owned()
         } else {
             "GET".to_owned()
@@ -329,22 +335,26 @@ fn inspect_gh_api(args: &[String], default_branch: Option<&str>) -> Option<Guard
         return None;
     }
 
-    if has_input || fields.iter().any(|(k, _)| k == "title" || k == "body") {
+    if parsed.has_input
+        || parsed
+            .fields
+            .iter()
+            .any(|(k, _)| k == "title" || k == "body")
+    {
         return Some(GuardViolation::DirectTitleOrBody {
             command: "gh api".to_owned(),
         });
     }
 
-    if let Some((_, base)) = fields.iter().rfind(|(k, _)| k == "base")
-        && !is_default_branch(base, default_branch)
-    {
-        return Some(GuardViolation::NonDefaultBaseRetarget {
+    parsed
+        .fields
+        .iter()
+        .rfind(|(k, _)| k == "base")
+        .filter(|(_, base)| !is_default_branch(base, default_branch))
+        .map(|(_, base)| GuardViolation::NonDefaultBaseRetarget {
             command: "gh api".to_owned(),
             base: base.clone(),
-        });
-    }
-
-    None
+        })
 }
 
 fn is_pulls_endpoint(path: &str) -> bool {
