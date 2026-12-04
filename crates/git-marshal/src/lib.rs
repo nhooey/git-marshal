@@ -5,5 +5,7 @@
 
 pub mod body;
 pub mod cli;
+pub mod close;
 pub mod git;
+pub mod rewrite;
 pub mod sync;

@@ -10,7 +10,9 @@ use git_marshal_core::stack::PrNumber;
 
 use crate::body::edit::{EditBodyOutcome, edit_body_optimistic};
 use crate::body::guard::{GuardMode, evaluate_hook_payload, mode_from_preferences};
+use crate::close::{CliCloseArchiveEdge, CloseOutcome, CloseRequest, execute_close};
 use crate::git::LocalRepo;
+use crate::rewrite::{CliRewriteEdge, RewriteOutcome, RewriteRequest, execute_rewrite};
 use crate::sync::footer::DEFAULT_ATTRIBUTION;
 use crate::sync::policy::{TrailerPolicy, single_commit_policy_from_preferences};
 use crate::sync::{
@@ -72,6 +74,55 @@ enum Command {
         /// File holding the new draft body to save.
         #[arg(long)]
         new_file: PathBuf,
+    },
+
+    /// Back up, archive, force-push with lease, and re-sync a rewritten pull request.
+    Rewrite {
+        #[command(flatten)]
+        common: CommonSyncArgs,
+
+        /// Backup JSON path for idempotent resumption (defaults to temp dir).
+        #[arg(long)]
+        backup: Option<PathBuf>,
+
+        /// Optional file path to write a title/body diff summary.
+        #[arg(long)]
+        diff_out: Option<PathBuf>,
+
+        /// Replace an unrecognised hand-edited body after verifying it matches the backup.
+        #[arg(long)]
+        replace_unrecognised_body: bool,
+
+        /// Preview rewrite without archiving, pushing, or mutating GitHub.
+        #[arg(long)]
+        dry_run: bool,
+    },
+
+    /// Archive and close a pull request after verifying stack and base-branch invariants.
+    Close {
+        /// Repository slug (`owner/name`; defaults to `origin`).
+        #[arg(long)]
+        repo: Option<String>,
+
+        /// Pull request number.
+        #[arg(long)]
+        pr: u64,
+
+        /// Reason recorded in the closing comment.
+        #[arg(long)]
+        reason: String,
+
+        /// Optional superseding pull request or commit label.
+        #[arg(long)]
+        superseded_by: Option<String>,
+
+        /// Mark that the PR belongs to an open linked stack (forces refusal).
+        #[arg(long)]
+        in_linked_stack: bool,
+
+        /// Preview without archiving or mutating GitHub.
+        #[arg(long)]
+        dry_run: bool,
     },
 
     /// Validate a PreToolUse hook JSON payload on stdin to block hand-written PR mutations.
@@ -165,6 +216,34 @@ pub fn run() -> i32 {
             base_file,
             new_file,
         } => run_edit_body(repo.as_deref(), pr, &base_file, &new_file),
+        Command::Rewrite {
+            common,
+            backup,
+            diff_out,
+            replace_unrecognised_body,
+            dry_run,
+        } => run_rewrite(
+            &common,
+            backup.as_deref(),
+            diff_out.as_deref(),
+            replace_unrecognised_body,
+            dry_run,
+        ),
+        Command::Close {
+            repo,
+            pr,
+            reason,
+            superseded_by,
+            in_linked_stack,
+            dry_run,
+        } => run_close(
+            repo.as_deref(),
+            pr,
+            &reason,
+            superseded_by.as_deref(),
+            in_linked_stack,
+            dry_run,
+        ),
         Command::Guard { mode } => run_guard(mode),
     }
 }
@@ -440,6 +519,173 @@ fn run_edit_body(repo_arg: Option<&str>, pr_raw: u64, base_file: &Path, new_file
                 merged_path.display()
             );
             1
+        }
+        Err(err) => {
+            eprintln!("{err}");
+            1
+        }
+    }
+}
+
+fn run_rewrite(
+    args: &CommonSyncArgs,
+    backup: Option<&Path>,
+    diff_out: Option<&Path>,
+    replace_unrecognised_body: bool,
+    dry_run: bool,
+) -> i32 {
+    let ctx = match load_git_context(args) {
+        Ok(ctx) => ctx,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return 2;
+        }
+    };
+    let Some(pr_number) = ctx.explicit_pr else {
+        eprintln!("--pr <N> is required for `git-marshal rewrite`");
+        return 2;
+    };
+    let Some(new_head_oid) = ctx.commits.last().map(|c| c.sha.as_str()) else {
+        eprintln!("commit range is empty");
+        return 2;
+    };
+
+    let mut forge = match build_github_forge() {
+        Ok(forge) => forge,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return 1;
+        }
+    };
+    let mut edge = CliRewriteEdge::new(&ctx.cwd);
+    let render_opts = build_render_options(args);
+    let policy = load_single_commit_policy(&ctx.cwd);
+    let backup_path = backup.map_or_else(
+        || {
+            std::env::temp_dir().join(format!(
+                "git-marshal-rewrite-{}-{}.json",
+                ctx.repo.name,
+                pr_number.get()
+            ))
+        },
+        Path::to_path_buf,
+    );
+
+    match execute_rewrite(
+        &mut forge,
+        &mut edge,
+        &RewriteRequest {
+            repo: &ctx.repo,
+            pr_number,
+            new_head_oid,
+            commits: &ctx.commits,
+            render_opts: &render_opts,
+            single_commit_policy: &policy,
+            backup_path: &backup_path,
+            diff_out,
+            replace_unrecognised_body,
+            dry_run,
+        },
+    ) {
+        Ok(RewriteOutcome::DryRun {
+            pr_number,
+            old_head,
+            new_head,
+        }) => {
+            println!("dry-run: would rewrite {pr_number} ({old_head} -> {new_head})");
+            0
+        }
+        Ok(RewriteOutcome::AlreadySynced { pr_number }) => {
+            println!("already synced: {pr_number}");
+            0
+        }
+        Ok(RewriteOutcome::Rewritten {
+            pr_number,
+            html_url,
+            ..
+        }) => {
+            println!("rewrote {pr_number} {html_url}");
+            0
+        }
+        Err(err) => {
+            eprintln!("{err}");
+            1
+        }
+    }
+}
+
+fn run_close(
+    repo_arg: Option<&str>,
+    pr_raw: u64,
+    reason: &str,
+    superseded_by: Option<&str>,
+    in_linked_stack: bool,
+    dry_run: bool,
+) -> i32 {
+    let number = match PrNumber::new(pr_raw) {
+        Ok(number) => number,
+        Err(err) => {
+            eprintln!("{err}");
+            return 2;
+        }
+    };
+
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let repo = match repo_arg {
+        Some(slug) => match RepoId::parse(slug) {
+            Ok(repo) => repo,
+            Err(err) => {
+                eprintln!("{err}");
+                return 2;
+            }
+        },
+        None => match LocalRepo::discover(&cwd).and_then(|local| local.origin_repo_id()) {
+            Ok(repo) => repo,
+            Err(err) => {
+                eprintln!("{err}");
+                return 2;
+            }
+        },
+    };
+
+    let mut forge = match build_github_forge() {
+        Ok(forge) => forge,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return 1;
+        }
+    };
+    let mut archive = CliCloseArchiveEdge::new(&cwd);
+
+    match execute_close(
+        &mut forge,
+        &mut archive,
+        &CloseRequest {
+            repo: &repo,
+            pr_number: number,
+            reason,
+            superseded_by,
+            in_linked_stack,
+            dry_run,
+        },
+    ) {
+        Ok(CloseOutcome::DryRun {
+            pr_number,
+            branch,
+            comment_preview,
+        }) => {
+            println!(
+                "dry-run: would archive `{branch}` and close {pr_number}\n\n{comment_preview}"
+            );
+            0
+        }
+        Ok(CloseOutcome::Closed {
+            pr_number,
+            archive_ref,
+            html_url,
+        }) => {
+            println!("closed {pr_number} {html_url} (archived at `{archive_ref}`)");
+            0
         }
         Err(err) => {
             eprintln!("{err}");
