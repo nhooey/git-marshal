@@ -569,31 +569,28 @@ fn load_single_commit_policy(project_dir: &Path) -> crate::sync::policy::SingleC
 
 fn read_preference_files(skill: &str, project_dir: &Path) -> Vec<String> {
     let filename = format!("{skill}.preferences.md");
-    let mut paths = Vec::new();
+    let user_path = std::env::var("CLAUDE_CONFIG_DIR")
+        .ok()
+        .map(|config_dir| PathBuf::from(config_dir).join("skills").join(&filename))
+        .or_else(|| {
+            std::env::var("HOME").ok().map(|home| {
+                PathBuf::from(home)
+                    .join(".claude")
+                    .join("skills")
+                    .join(&filename)
+            })
+        });
 
-    if let Ok(config_dir) = std::env::var("CLAUDE_CONFIG_DIR") {
-        paths.push(PathBuf::from(config_dir).join("skills").join(&filename));
-    } else if let Ok(home) = std::env::var("HOME") {
-        paths.push(
-            PathBuf::from(home)
-                .join(".claude")
-                .join("skills")
-                .join(&filename),
-        );
-    }
-
-    let resolved_project = std::env::var("CLAUDE_PROJECT_DIR")
+    let project_path = std::env::var("CLAUDE_PROJECT_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|_| project_dir.to_path_buf());
-    paths.push(
-        resolved_project
-            .join(".agents")
-            .join("skills")
-            .join(&filename),
-    );
+        .unwrap_or_else(|_| project_dir.to_path_buf())
+        .join(".agents")
+        .join("skills")
+        .join(&filename);
 
-    paths
+    user_path
         .into_iter()
+        .chain(std::iter::once(project_path))
         .filter_map(|path| std::fs::read_to_string(path).ok())
         .collect()
 }

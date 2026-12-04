@@ -164,24 +164,33 @@ pub fn format_drift_report(
     status: LiveBodyStatus,
     save_cmd: &str,
 ) -> String {
-    let mut lines = vec![
+    let header = [
         format!("{label} has drifted from its commits."),
         status_note(status, save_cmd),
     ];
 
-    if live.title != rendered.title {
-        lines.push("title:".to_owned());
-        lines.push(format!("  PR:     {}", live.title));
-        lines.push(format!("  render: {}", rendered.title));
-    }
+    let title_diff = (live.title != rendered.title).then(|| {
+        [
+            "title:".to_owned(),
+            format!("  PR:     {}", live.title),
+            format!("  render: {}", rendered.title),
+        ]
+    });
 
     let normalized_live = normalize_crlf(&live.body);
-    if normalized_live != rendered.body {
-        lines.push("body diff (PR vs render, first 8 differing lines):".to_owned());
-        lines.push(simple_line_diff(&normalized_live, &rendered.body, 8));
-    }
+    let body_diff = (normalized_live != rendered.body).then(|| {
+        [
+            "body diff (PR vs render, first 8 differing lines):".to_owned(),
+            simple_line_diff(&normalized_live, &rendered.body, 8),
+        ]
+    });
 
-    lines.join("\n")
+    header
+        .into_iter()
+        .chain(title_diff.into_iter().flatten())
+        .chain(body_diff.into_iter().flatten())
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Formats a refusal message when `sync` declines to overwrite a hand-edited
@@ -202,15 +211,17 @@ pub fn format_refusal(
         );
     }
 
-    let missing = fold::missing_from_render(&live.body, &rendered.body);
-    let mut lines = vec![format!(
+    let missing_lines = fold::missing_from_render(&live.body, &rendered.body)
+        .into_iter()
+        .map(|block| format!("  \"{block}\""));
+
+    std::iter::once(format!(
         "{label}'s body holds text its commit message doesn't, so it wasn't overwritten:"
-    )];
-    for block in missing {
-        lines.push(format!("  \"{block}\""));
-    }
-    lines.push(fold_advice(save_cmd));
-    lines.join("\n")
+    ))
+    .chain(missing_lines)
+    .chain(std::iter::once(fold_advice(save_cmd)))
+    .collect::<Vec<_>>()
+    .join("\n")
 }
 
 fn status_note(status: LiveBodyStatus, save_cmd: &str) -> String {
@@ -294,24 +305,17 @@ fn simple_line_diff(live: &str, rendered: &str, max_lines: usize) -> String {
     let rendered_lines: Vec<&str> = rendered.lines().collect();
     let max_len = live_lines.len().max(rendered_lines.len());
 
-    let mut diff_lines = Vec::new();
-    for idx in 0..max_len {
-        let left = live_lines.get(idx).copied();
-        let right = rendered_lines.get(idx).copied();
-        if left != right {
-            if let Some(l) = left {
-                diff_lines.push(format!("  - {l}"));
-            }
-            if let Some(r) = right {
-                diff_lines.push(format!("  + {r}"));
-            }
-            if diff_lines.len() >= max_lines {
-                break;
-            }
-        }
-    }
-    diff_lines
-        .into_iter()
+    (0..max_len)
+        .filter_map(|idx| {
+            let left = live_lines.get(idx).copied();
+            let right = rendered_lines.get(idx).copied();
+            (left != right).then(|| {
+                left.map(|line| format!("  - {line}"))
+                    .into_iter()
+                    .chain(right.map(|line| format!("  + {line}")))
+            })
+        })
+        .flatten()
         .take(max_lines)
         .collect::<Vec<_>>()
         .join("\n")

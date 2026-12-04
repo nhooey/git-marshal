@@ -131,12 +131,11 @@ pub fn render_commits(
         return Err(SyncError::InvalidRange(problems.join("\n")));
     }
 
-    let mut warnings = Vec::new();
-    match multi_commit_verdict(commits, single_commit_policy, base_branch) {
-        MultiCommitVerdict::Ok => {}
-        MultiCommitVerdict::Warn(warning) => warnings.push(warning),
+    let warnings = match multi_commit_verdict(commits, single_commit_policy, base_branch) {
+        MultiCommitVerdict::Ok => Vec::new(),
+        MultiCommitVerdict::Warn(warning) => vec![warning],
         MultiCommitVerdict::Refuse(message) => return Err(SyncError::SingleCommitRefused(message)),
-    }
+    };
 
     let lead =
         lead_commit(commits, render_opts.lead_prefix.as_deref()).ok_or(SyncError::EmptyRange)?;

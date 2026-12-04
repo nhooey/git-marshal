@@ -74,10 +74,7 @@ pub fn parse_preferences(markdown: &str) -> BTreeMap<String, String> {
     let options = Options::default();
     let root = parse_document(&arena, markdown, &options);
 
-    let mut items = Vec::new();
-    collect_list_items(root, &mut items);
-
-    items
+    collect_list_items(root)
         .into_iter()
         .filter_map(|item| {
             let paragraph = item
@@ -193,21 +190,20 @@ pub fn lead_commit<'a>(
 pub fn kept_trailers(commits: &[RangeCommit], policy: TrailerPolicy) -> Vec<String> {
     match policy {
         TrailerPolicy::Drop => Vec::new(),
-        TrailerPolicy::Keep => {
-            let mut seen = BTreeSet::new();
-            commits
-                .iter()
-                .flat_map(|commit| commit.trailers.iter())
-                .filter(|trailer| !trailer.key.eq_ignore_ascii_case(MULTI_COMMIT_KEY))
-                .filter(|trailer| {
-                    seen.insert((
-                        trailer.key.to_ascii_lowercase(),
-                        trailer.value.trim().to_owned(),
-                    ))
-                })
-                .map(|trailer| format!("{}: {}", trailer.key, trailer.value.trim()))
-                .collect()
-        }
+        TrailerPolicy::Keep => commits
+            .iter()
+            .flat_map(|commit| commit.trailers.iter())
+            .filter(|trailer| !trailer.key.eq_ignore_ascii_case(MULTI_COMMIT_KEY))
+            .scan(BTreeSet::new(), |seen, trailer| {
+                let key = (
+                    trailer.key.to_ascii_lowercase(),
+                    trailer.value.trim().to_owned(),
+                );
+                Some(seen.insert(key).then_some(trailer))
+            })
+            .flatten()
+            .map(|trailer| format!("{}: {}", trailer.key, trailer.value.trim()))
+            .collect(),
     }
 }
 
@@ -288,13 +284,11 @@ fn short_sha(sha: &str) -> &str {
     sha.get(..7).unwrap_or(sha)
 }
 
-fn collect_list_items<'a>(node: &'a AstNode<'a>, out: &mut Vec<&'a AstNode<'a>>) {
-    if matches!(node.data.borrow().value, NodeValue::Item(_)) {
-        out.push(node);
-    }
-    for child in node.children() {
-        collect_list_items(child, out);
-    }
+fn collect_list_items<'a>(node: &'a AstNode<'a>) -> Vec<&'a AstNode<'a>> {
+    let own = matches!(node.data.borrow().value, NodeValue::Item(_)).then_some(node);
+    own.into_iter()
+        .chain(node.children().flat_map(collect_list_items))
+        .collect()
 }
 
 #[cfg(test)]
