@@ -9,6 +9,7 @@ pub mod cli;
 pub mod close;
 pub mod git;
 pub mod rewrite;
+pub mod stack;
 pub mod status;
 pub mod sync;
 pub mod watch;
