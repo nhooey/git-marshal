@@ -73,6 +73,12 @@ impl LocalRepo {
         Ok(Self { repo })
     }
 
+    /// Returns the working tree root directory, if this is a non-bare checkout.
+    #[must_use]
+    pub fn workdir(&self) -> Option<&Path> {
+        self.repo.workdir()
+    }
+
     /// Returns the short name of the currently checked-out branch.
     ///
     /// # Errors

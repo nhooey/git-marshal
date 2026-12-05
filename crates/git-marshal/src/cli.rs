@@ -3,7 +3,8 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use git_marshal_core::forge::auth::{AuthFlags, AuthScope, resolve_github_token};
 use git_marshal_core::forge::github::GitHubForge;
 use git_marshal_core::forge::{Forge, RepoId};
 use git_marshal_core::journal::JournalFile;
@@ -35,6 +36,31 @@ use crate::sync::{
 };
 use crate::watch::{format_event_line, poll_pull_request};
 
+#[derive(Debug, Clone, Default, Args)]
+struct SecretSpecArgs {
+    /// Path to a SecretSpec TOML file used when GH_TOKEN/GITHUB_TOKEN is unset.
+    #[arg(long, global = true)]
+    secretspec_file: Option<PathBuf>,
+
+    /// SecretSpec profile to read when falling back to SecretSpec.
+    #[arg(long, global = true)]
+    secretspec_profile: Option<String>,
+
+    /// SecretSpec secret key name to read (defaults to GITHUB_TOKEN).
+    #[arg(long, global = true)]
+    secretspec_secret: Option<String>,
+}
+
+impl SecretSpecArgs {
+    fn to_auth_flags(&self) -> AuthFlags {
+        AuthFlags {
+            secretspec_file: self.secretspec_file.clone(),
+            secretspec_profile: self.secretspec_profile.clone(),
+            secretspec_secret: self.secretspec_secret.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Parser)]
 #[command(
     name = "git-marshal",
@@ -42,6 +68,9 @@ use crate::watch::{format_event_line, poll_pull_request};
     about = "Pull request sync, rewrite, close, single-commit restacking, and status tooling"
 )]
 pub struct Cli {
+    #[command(flatten)]
+    auth: SecretSpecArgs,
+
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -362,6 +391,7 @@ enum StatusFormatArg {
 #[must_use]
 pub fn run() -> i32 {
     let cli = Cli::parse();
+    let auth_flags = cli.auth.to_auth_flags();
     let Some(command) = cli.command else {
         return 0;
     };
@@ -373,14 +403,20 @@ pub fn run() -> i32 {
             draft,
             dropped_text_saved,
             force,
-        } => run_sync(&common, draft, dropped_text_saved.as_deref(), force),
-        Command::Check(args) => run_check(&args),
+        } => run_sync(
+            &common,
+            draft,
+            dropped_text_saved.as_deref(),
+            force,
+            &auth_flags,
+        ),
+        Command::Check(args) => run_check(&args, &auth_flags),
         Command::EditBody {
             repo,
             pr,
             base_file,
             new_file,
-        } => run_edit_body(repo.as_deref(), pr, &base_file, &new_file),
+        } => run_edit_body(repo.as_deref(), pr, &base_file, &new_file, &auth_flags),
         Command::Rewrite {
             common,
             backup,
@@ -393,6 +429,7 @@ pub fn run() -> i32 {
             diff_out.as_deref(),
             replace_unrecognised_body,
             dry_run,
+            &auth_flags,
         ),
         Command::Close {
             repo,
@@ -408,21 +445,31 @@ pub fn run() -> i32 {
             superseded_by.as_deref(),
             in_linked_stack,
             dry_run,
+            &auth_flags,
         ),
-        Command::Status { repo, pr, format } => run_status(repo.as_deref(), pr, format),
+        Command::Status { repo, pr, format } => {
+            run_status(repo.as_deref(), pr, format, &auth_flags)
+        }
         Command::Watch {
             repo,
             pr,
             quiet_initial,
             interval,
             max_polls,
-        } => run_watch(repo.as_deref(), pr, quiet_initial, interval, max_polls),
+        } => run_watch(
+            repo.as_deref(),
+            pr,
+            quiet_initial,
+            interval,
+            max_polls,
+            &auth_flags,
+        ),
         Command::Activity {
             repo,
             user,
             since,
             json,
-        } => run_activity(repo.as_deref(), &user, &since, json),
+        } => run_activity(repo.as_deref(), &user, &since, json, &auth_flags),
         Command::Stack { action } => match action {
             StackCommand::Build {
                 plan,
@@ -453,6 +500,7 @@ pub fn run() -> i32 {
                 backup_dir.as_deref(),
                 draft,
                 dry_run,
+                &auth_flags,
             ),
             StackCommand::Status { plan, journal } => run_stack_status(&plan, &journal),
         },
@@ -499,7 +547,7 @@ fn run_render(args: &CommonSyncArgs) -> i32 {
     }
 }
 
-fn run_check(args: &CommonSyncArgs) -> i32 {
+fn run_check(args: &CommonSyncArgs, auth_flags: &AuthFlags) -> i32 {
     let ctx = match load_git_context(args) {
         Ok(ctx) => ctx,
         Err(msg) => {
@@ -507,7 +555,8 @@ fn run_check(args: &CommonSyncArgs) -> i32 {
             return 2;
         }
     };
-    let forge = match build_github_forge() {
+    let reason = format!("git-marshal check {}", ctx.repo);
+    let forge = match build_github_forge(auth_flags, &ctx.cwd, &reason, args.quiet) {
         Ok(forge) => forge,
         Err(msg) => {
             eprintln!("{msg}");
@@ -574,6 +623,7 @@ fn run_sync(
     draft: bool,
     dropped_text_saved: Option<&Path>,
     force: bool,
+    auth_flags: &AuthFlags,
 ) -> i32 {
     let ctx = match load_git_context(args) {
         Ok(ctx) => ctx,
@@ -594,7 +644,8 @@ fn run_sync(
     };
     let saved_backup_path = dropped_text_saved.map(|p| p.display().to_string());
 
-    let mut forge = match build_github_forge() {
+    let reason = format!("git-marshal sync {}", ctx.repo);
+    let mut forge = match build_github_forge(auth_flags, &ctx.cwd, &reason, args.quiet) {
         Ok(forge) => forge,
         Err(msg) => {
             eprintln!("{msg}");
@@ -660,7 +711,13 @@ fn run_sync(
     }
 }
 
-fn run_edit_body(repo_arg: Option<&str>, pr_raw: u64, base_file: &Path, new_file: &Path) -> i32 {
+fn run_edit_body(
+    repo_arg: Option<&str>,
+    pr_raw: u64,
+    base_file: &Path,
+    new_file: &Path,
+    auth_flags: &AuthFlags,
+) -> i32 {
     let number = match PrNumber::new(pr_raw) {
         Ok(number) => number,
         Err(err) => {
@@ -687,7 +744,8 @@ fn run_edit_body(repo_arg: Option<&str>, pr_raw: u64, base_file: &Path, new_file
         },
     };
 
-    let mut forge = match build_github_forge() {
+    let reason = format!("git-marshal edit-body {repo}#{pr_raw}");
+    let mut forge = match build_github_forge(auth_flags, &cwd, &reason, false) {
         Ok(forge) => forge,
         Err(msg) => {
             eprintln!("{msg}");
@@ -750,6 +808,7 @@ fn run_rewrite(
     diff_out: Option<&Path>,
     replace_unrecognised_body: bool,
     dry_run: bool,
+    auth_flags: &AuthFlags,
 ) -> i32 {
     let ctx = match load_git_context(args) {
         Ok(ctx) => ctx,
@@ -767,7 +826,8 @@ fn run_rewrite(
         return 2;
     };
 
-    let mut forge = match build_github_forge() {
+    let reason = format!("git-marshal rewrite {}#{}", ctx.repo, pr_number.get());
+    let mut forge = match build_github_forge(auth_flags, &ctx.cwd, &reason, args.quiet) {
         Ok(forge) => forge,
         Err(msg) => {
             eprintln!("{msg}");
@@ -838,6 +898,7 @@ fn run_close(
     superseded_by: Option<&str>,
     in_linked_stack: bool,
     dry_run: bool,
+    auth_flags: &AuthFlags,
 ) -> i32 {
     let number = match PrNumber::new(pr_raw) {
         Ok(number) => number,
@@ -856,7 +917,8 @@ fn run_close(
         }
     };
 
-    let mut forge = match build_github_forge() {
+    let auth_reason = format!("git-marshal close {repo}#{pr_raw}");
+    let mut forge = match build_github_forge(auth_flags, &cwd, &auth_reason, false) {
         Ok(forge) => forge,
         Err(msg) => {
             eprintln!("{msg}");
@@ -902,7 +964,13 @@ fn run_close(
     }
 }
 
-fn run_status(repo_arg: Option<&str>, pr_arg: Option<u64>, format: StatusFormatArg) -> i32 {
+fn run_status(
+    repo_arg: Option<&str>,
+    pr_arg: Option<u64>,
+    format: StatusFormatArg,
+    auth_flags: &AuthFlags,
+) -> i32 {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let repo = match resolve_repo_arg(repo_arg) {
         Ok(repo) => repo,
         Err(msg) => {
@@ -910,7 +978,11 @@ fn run_status(repo_arg: Option<&str>, pr_arg: Option<u64>, format: StatusFormatA
             return 2;
         }
     };
-    let forge = match build_github_forge() {
+    let reason = pr_arg.map_or_else(
+        || format!("git-marshal status {repo}"),
+        |number| format!("git-marshal status {repo}#{number}"),
+    );
+    let forge = match build_github_forge(auth_flags, &cwd, &reason, false) {
         Ok(forge) => forge,
         Err(msg) => {
             eprintln!("{msg}");
@@ -956,7 +1028,9 @@ fn run_watch(
     quiet_initial: bool,
     interval: u64,
     max_polls: usize,
+    auth_flags: &AuthFlags,
 ) -> i32 {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let repo = match resolve_repo_arg(repo_arg) {
         Ok(repo) => repo,
         Err(msg) => {
@@ -971,7 +1045,8 @@ fn run_watch(
             return 2;
         }
     };
-    let forge = match build_github_forge() {
+    let reason = format!("git-marshal watch {repo}#{pr_raw}");
+    let forge = match build_github_forge(auth_flags, &cwd, &reason, false) {
         Ok(forge) => forge,
         Err(msg) => {
             eprintln!("{msg}");
@@ -998,7 +1073,14 @@ fn run_watch(
     }
 }
 
-fn run_activity(repo_arg: Option<&str>, user: &str, since_raw: &str, as_json: bool) -> i32 {
+fn run_activity(
+    repo_arg: Option<&str>,
+    user: &str,
+    since_raw: &str,
+    as_json: bool,
+    auth_flags: &AuthFlags,
+) -> i32 {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let repo = match resolve_repo_arg(repo_arg) {
         Ok(repo) => repo,
         Err(msg) => {
@@ -1013,7 +1095,8 @@ fn run_activity(repo_arg: Option<&str>, user: &str, since_raw: &str, as_json: bo
             return 2;
         }
     };
-    let forge = match build_github_forge() {
+    let reason = format!("git-marshal activity {repo}");
+    let forge = match build_github_forge(auth_flags, &cwd, &reason, false) {
         Ok(forge) => forge,
         Err(msg) => {
             eprintln!("{msg}");
@@ -1124,6 +1207,7 @@ fn run_stack_publish(
     backup_dir: Option<&Path>,
     draft_new: bool,
     dry_run: bool,
+    auth_flags: &AuthFlags,
 ) -> i32 {
     let repo = match resolve_repo_arg(repo_arg) {
         Ok(repo) => repo,
@@ -1158,7 +1242,8 @@ fn run_stack_publish(
             return 2;
         }
     };
-    let mut forge = match build_github_forge() {
+    let reason = format!("git-marshal stack publish {repo}");
+    let mut forge = match build_github_forge(auth_flags, &cwd, &reason, false) {
         Ok(forge) => forge,
         Err(msg) => {
             eprintln!("{msg}");
@@ -1400,11 +1485,17 @@ fn read_preference_files(skill: &str, project_dir: &Path) -> Vec<String> {
         .collect()
 }
 
-fn build_github_forge() -> Result<GitHubForge, String> {
-    let token = std::env::var("GH_TOKEN")
-        .or_else(|_| std::env::var("GITHUB_TOKEN"))
-        .map_err(|_| {
-            "missing GitHub token: set GH_TOKEN or GITHUB_TOKEN in the environment".to_owned()
-        })?;
+fn build_github_forge(
+    auth_flags: &AuthFlags,
+    project_dir: &Path,
+    reason: &str,
+    quiet: bool,
+) -> Result<GitHubForge, String> {
+    let repo_root = LocalRepo::discover(project_dir)
+        .ok()
+        .and_then(|local| local.workdir().map(Path::to_path_buf))
+        .unwrap_or_else(|| project_dir.to_path_buf());
+    let token = resolve_github_token(AuthScope::Standard, auth_flags, &repo_root, reason, quiet)
+        .map_err(|err| err.to_string())?;
     GitHubForge::from_token(token).map_err(|err| err.to_string())
 }

@@ -27,7 +27,7 @@ Requirements:
 - **`gfm`:** parses and formats GitHub Flavored Markdown through `comrak`'s AST to unwrap hard-wrapped paragraphs, turn `path:line` and `path:start-end` inline code spans into pinned GitHub blob permalinks without regular expressions, and compare bodies semantically.
 - **`stack`:** models single-commit pull request stacks as a validated DAG with deterministic `BTreeMap`/`BTreeSet` topological ordering, ancestor/descendant queries, and cycle/duplicate/missing-parent rejection.
 - **`journal`:** encodes and parses append-only JSONL journals with truncated-tail recovery at EOF and a thin `JournalFile` edge for durable appends and truncation.
-- **`forge`:** defines the immutable pull request domain types, the `Forge` effect trait (`&self` for reads, `&mut self` for writes), `FakeForge` for offline tests, and `forge::github::GitHubForge` backed by `octocrab` (REST) and `graphql_client` (typed GraphQL).
+- **`forge`:** defines the immutable pull request domain types, the `Forge` effect trait (`&self` for reads, `&mut self` for writes), `FakeForge` for offline tests, `forge::auth` for layered `GH_TOKEN`/`GITHUB_TOKEN` and SecretSpec token resolution, and `forge::github::GitHubForge` backed by `octocrab` (REST) and `graphql_client` (typed GraphQL).
 
 ## Pull request sync CLI (`git-marshal`)
 
@@ -37,6 +37,26 @@ Requirements:
 - **`git-marshal edit-body`:** performs optimistic-concurrency body updates against the live pull request, writing a `git merge-file` three-way merge when the live body diverged from `--base-file`.
 - **`git-marshal guard`:** evaluates PreToolUse hook JSON payloads on stdin to block hand-written `gh pr create --fill`, `gh pr edit --body`/`--title`, `gh api` mutations to `pulls`, and non-default `--base` retargets.
 - **`git-marshal prepare-commit-msg`:** stamps `Assisted-by: <harness>:<model>` into a commit message file from live agent metadata or transcripts (or `GIT_MARSHAL_ATTRIBUTION`), preserving higher-tier trailers on amend and leaving human and merge commits untouched.
+
+## Authentication
+
+Commands that contact GitHub (`sync`, `check`, `edit-body`, `rewrite`, `close`, `status`, `watch`, `activity`, `stack publish`) resolve a token in four layers; offline commands (`render`, `guard`, `prepare-commit-msg`, `stack build`, `stack status`) never read credentials.
+
+1. **Environment variables:** `GH_TOKEN`, then `GITHUB_TOKEN` (skipped by elevated merge operations in `git-merge-train`, which require SecretSpec elevation).
+2. **CLI flags:** `--secretspec-file <path>`, `--secretspec-profile <name>`, and `--secretspec-secret <KEY>` on both `git-marshal` and `git-merge-train`.
+3. **Config files:** `${XDG_CONFIG_HOME:-~/.config}/git-marshal/config.toml`, optionally overridden by `.git-marshal.toml` in the repository root:
+
+```toml
+[auth.secretspec]
+file = "~/.config/secretspec/github.toml" # optional
+profile = "default"
+merge_profile = "pull-request-merge"
+secret = "GITHUB_TOKEN"
+```
+
+4. **Auto-discovery:** `./secretspec.toml` in the repository root when it declares the requested secret under the active profile, then `${XDG_CONFIG_HOME:-~/.config}/secretspec/github.toml`.
+
+When falling back to SecretSpec, the CLI prints an `auth:` notice on `stderr` before running `secretspec get` from `PATH` (suppressed by `--quiet`) and never prints or logs the token value.
 
 ## Development
 
