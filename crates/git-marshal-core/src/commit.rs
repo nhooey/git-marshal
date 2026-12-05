@@ -274,7 +274,7 @@ fn split_trailing_trailers<'a>(lines: &'a [&'a str]) -> (&'a [&'a str], Vec<Trai
     }
 }
 
-fn parse_trailer_line(line: &str) -> Option<Trailer> {
+pub(crate) fn parse_trailer_line(line: &str) -> Option<Trailer> {
     let (raw_key, raw_value) = line.split_once(": ")?;
     let is_valid_key = !raw_key.is_empty()
         && raw_key

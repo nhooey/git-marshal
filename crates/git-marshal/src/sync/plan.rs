@@ -286,10 +286,15 @@ fn is_legacy_generated(body: &str, commits: &[RangeCommit]) -> bool {
 fn strip_trailing_attribution(body: &str) -> &str {
     let trimmed = body.trim_end();
     match trimmed.rsplit_once('\n') {
-        Some((before, last)) if last.trim_start().starts_with('🤖') => before.trim_end(),
-        None if trimmed.starts_with('🤖') => "",
+        Some((before, last)) if is_attribution_line(last) => before.trim_end(),
+        None if is_attribution_line(trimmed) => "",
         _ => trimmed,
     }
+}
+
+fn is_attribution_line(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    trimmed.starts_with('🤖') || trimmed.starts_with("Assisted by ")
 }
 
 fn normalize_ws(text: &str) -> String {
@@ -344,7 +349,7 @@ mod tests {
             body: footer::assemble(
                 "Original body.",
                 "abcdef1234567",
-                Some(footer::DEFAULT_ATTRIBUTION),
+                Some("Assisted by antigravity:gemini-4-carbon"),
             ),
         };
         let live = RenderedPr {

@@ -6,6 +6,7 @@ This repository is a Cargo workspace with three crates: `git-marshal-core` (libr
 ## Layout
 
 - **`crates/git-marshal-core`:** pure functional core over immutable values plus thin I/O edges.
+  - `src/attribution.rs`: `Assisted-by:` trailer parsing, model tier/version ranking, transcript JSONL extraction, commit-message trailer merging, and PR footer formatting (pure).
   - `src/commit.rs`: commit-message parser and linter (pure).
   - `src/gfm.rs`: `comrak` GFM AST paragraph unwrapping, code-reference linkification, and semantic body comparison (pure).
   - `src/stack.rs`: validated stack DAG, deterministic topological sort, and ancestry queries (pure).
@@ -16,7 +17,8 @@ This repository is a Cargo workspace with three crates: `git-marshal-core` (libr
   - `src/sync/`: pure commit-mirrored PR rendering, `pr-body` SHA-256 footer markers, `comrak` AST fold checking, single-commit policy, drift reporting, and sync planning.
   - `src/body/`: optimistic-concurrency `edit-body` (`git merge-file` fallback) and pure PreToolUse `guard` shell analyzer.
   - `src/git.rs`: read-only `gix` repository discovery and commit-range reader.
-  - `src/cli.rs`: `clap` subcommands (`render`, `sync`, `check`, `edit-body`, `guard`).
+  - `src/prepare_commit_msg.rs`: thin env/transcript edge for `git-marshal prepare-commit-msg`.
+  - `src/cli.rs`: `clap` subcommands (`render`, `sync`, `check`, `edit-body`, `guard`, `prepare-commit-msg`).
 - **`crates/git-merge-train`:** CLI binary for multi-repository merge trains.
 - **`skills-devshell/`:** isolated sub-flake invoked at runtime by the root dev shell to reconcile `.agents/skills/` without adding skill source inputs to the root `flake.lock`.
 

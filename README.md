@@ -22,6 +22,7 @@ Requirements:
 
 ## Core library (`git-marshal-core`)
 
+- **`attribution`:** parses `Assisted-by: <harness>:<model>` trailers and session transcripts, ranks models by capability tier and version tuple while preserving full model identifiers, merges trailers into commit messages without downgrading on amend, and formats pull request attribution footers.
 - **`commit`:** parses subjects, blank separator lines, bodies, and trailing trailers, and lints against 72-character subject/body limits, trailing periods, `fixup!`/`squash!`/`amend!` prefixes, and allowed `Multi-commit:` trailer reasons.
 - **`gfm`:** parses and formats GitHub Flavored Markdown through `comrak`'s AST to unwrap hard-wrapped paragraphs, turn `path:line` and `path:start-end` inline code spans into pinned GitHub blob permalinks without regular expressions, and compare bodies semantically.
 - **`stack`:** models single-commit pull request stacks as a validated DAG with deterministic `BTreeMap`/`BTreeSet` topological ordering, ancestor/descendant queries, and cycle/duplicate/missing-parent rejection.
@@ -30,11 +31,12 @@ Requirements:
 
 ## Pull request sync CLI (`git-marshal`)
 
-- **`git-marshal render`:** renders the pull request title and body from a commit range (unwrapped GFM paragraphs, pinned code links, trailers dropped by default, invisible `pr-body` SHA-256 marker and attribution footer appended) without touching GitHub.
+- **`git-marshal render`:** renders the pull request title and body from a commit range (unwrapped GFM paragraphs, pinned code links, trailers dropped by default, invisible `pr-body` SHA-256 marker appended, and an `Assisted by <harness>:<model>` footer inherited from the highest-ranked `Assisted-by:` trailer per harness when present) without touching GitHub.
 - **`git-marshal sync`:** creates or updates the open pull request so it mirrors its commits, enforces the single-commit policy unless an allowed `Multi-commit:` trailer is present, verifies read-back, and refuses to overwrite unfolded hand-edited text unless `--dropped-text-saved <file>` or `--force` is passed.
 - **`git-marshal check`:** compares the live pull request against the rendered commit range byte for byte without mutating GitHub.
 - **`git-marshal edit-body`:** performs optimistic-concurrency body updates against the live pull request, writing a `git merge-file` three-way merge when the live body diverged from `--base-file`.
 - **`git-marshal guard`:** evaluates PreToolUse hook JSON payloads on stdin to block hand-written `gh pr create --fill`, `gh pr edit --body`/`--title`, `gh api` mutations to `pulls`, and non-default `--base` retargets.
+- **`git-marshal prepare-commit-msg`:** stamps `Assisted-by: <harness>:<model>` into a commit message file from live agent metadata or transcripts (or `GIT_MARSHAL_ATTRIBUTION`), preserving higher-tier trailers on amend and leaving human and merge commits untouched.
 
 ## Development
 

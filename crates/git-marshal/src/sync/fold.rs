@@ -56,7 +56,9 @@ fn extract_own_live_blocks(live: &str) -> Vec<String> {
         .filter(|node| !is_paragraph_starting_with(node, "Stacks on "))
         .collect::<Vec<_>>();
 
-    let without_attribution = drop_last_if(filtered, |node| is_paragraph_starting_with(node, "🤖"));
+    let without_attribution = drop_last_if(filtered, |node| {
+        is_paragraph_starting_with(node, "🤖") || is_paragraph_starting_with(node, "Assisted by ")
+    });
     let without_trailers = drop_last_if(without_attribution, |node| {
         is_trailer_block(node, &source_lines)
     });
