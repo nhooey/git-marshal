@@ -2,10 +2,6 @@
 
 use sha2::{Digest, Sha256};
 
-/// Default attribution line appended below the invisible `pr-body` marker.
-pub const DEFAULT_ATTRIBUTION: &str =
-    "🤖 Generated with [Claude Code](https://claude.com/claude-code)";
-
 const MARKER_PREFIX: &str = "[//]: # (pr-body: generated from ";
 const MARKER_MID: &str = "; digest ";
 const MARKER_SUFFIX: &str = ")";
@@ -124,7 +120,7 @@ mod tests {
         let body = assemble(
             "Explain why this change exists.",
             "abcdef1234",
-            Some(DEFAULT_ATTRIBUTION),
+            Some("Assisted by antigravity:gemini-4-carbon"),
         );
         assert_eq!(edit_status(&body), EditStatus::Untouched);
 
@@ -142,7 +138,7 @@ mod tests {
         let generated = assemble(
             "Original rationale.",
             "abcdef1234",
-            Some(DEFAULT_ATTRIBUTION),
+            Some("Assisted by antigravity:gemini-4-carbon"),
         );
         let edited = generated.replace("Original", "Hand-edited");
         assert_eq!(edit_status(&edited), EditStatus::Edited);

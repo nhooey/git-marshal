@@ -5,6 +5,7 @@ pub mod footer;
 pub mod plan;
 pub mod policy;
 
+use git_marshal_core::attribution;
 use git_marshal_core::forge::{
     CreatePullRequest, Forge, ForgeError, PullRequest, RepoId, UpdatePullRequest,
 };
@@ -21,25 +22,27 @@ use crate::sync::policy::{
     multi_commit_verdict, range_problems,
 };
 
+/// How the pull request attribution footer line is chosen.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum AttributionPolicy {
+    /// Inherit from `Assisted-by:` trailers across the commit range, omitting
+    /// the line when no commit carries one.
+    #[default]
+    InheritFromCommits,
+    /// Use an explicit custom attribution line (`--footer <text>`).
+    Custom(String),
+    /// Omit the attribution line (`--no-footer`).
+    None,
+}
+
 /// Options controlling how a commit range is rendered into a pull request title
 /// and body.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RenderOptions {
     pub lead_prefix: Option<String>,
     pub trailers: TrailerPolicy,
-    pub attribution: Option<String>,
+    pub attribution: AttributionPolicy,
     pub verbatim: bool,
-}
-
-impl Default for RenderOptions {
-    fn default() -> Self {
-        Self {
-            lead_prefix: None,
-            trailers: TrailerPolicy::Drop,
-            attribution: Some(footer::DEFAULT_ATTRIBUTION.to_owned()),
-            verbatim: false,
-        }
-    }
 }
 
 /// Result of checking an open pull request against its commit range.
@@ -167,7 +170,20 @@ pub fn render_commits(
         (None, None) => String::new(),
     };
 
-    let full_body = footer::assemble(&above, &head.sha, render_opts.attribution.as_deref());
+    let attribution_line = match &render_opts.attribution {
+        AttributionPolicy::None => None,
+        AttributionPolicy::Custom(text) => Some(text.clone()),
+        AttributionPolicy::InheritFromCommits => {
+            let all_trailers: Vec<_> = commits
+                .iter()
+                .flat_map(|commit| commit.trailers.iter().cloned())
+                .collect();
+            let inherited = attribution::extract_from_trailers(&all_trailers);
+            attribution::format_pr_footer(&inherited)
+        }
+    };
+
+    let full_body = footer::assemble(&above, &head.sha, attribution_line.as_deref());
 
     Ok((
         RenderedPr {
@@ -536,6 +552,152 @@ mod tests {
                 ..
             }
         ));
+        Ok(())
+    }
+
+    fn commit_with_trailers(
+        sha: &str,
+        subject: &str,
+        body: &str,
+        trailers: Vec<(&str, &str)>,
+    ) -> RangeCommit {
+        RangeCommit {
+            sha: sha.to_owned(),
+            parents: vec!["0000000".to_owned()],
+            subject: subject.to_owned(),
+            body: Some(body.to_owned()),
+            raw_body: body.to_owned(),
+            trailers: trailers
+                .into_iter()
+                .map(|(key, value)| git_marshal_core::commit::Trailer {
+                    key: key.to_owned(),
+                    value: value.to_owned(),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn render_and_sync_omit_attribution_footer_when_commits_lack_assisted_by()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let repo = RepoId::parse("nhooey/git-marshal")?;
+        let commits = vec![one_commit(
+            "abcdef1234567",
+            "Human commit",
+            "Plain rationale.",
+        )];
+        let opts = RenderOptions::default();
+        let policy = SingleCommitPolicy::default();
+
+        let (rendered, _) = render_commits(&commits, &repo, "master", &opts, &policy)?;
+        let expected_marker =
+            footer::format_marker("abcdef1234567", &footer::sha256_hex("Plain rationale."));
+        assert_eq!(
+            rendered.body,
+            format!("Plain rationale.\n\n{expected_marker}")
+        );
+        assert!(!rendered.body.contains("Assisted by"));
+        assert!(!rendered.body.contains("Claude Code"));
+
+        let mut forge = FakeForge::new();
+        let (created, _) = sync_pull_request(
+            &mut forge,
+            &SyncRequest {
+                repo: &repo,
+                head_ref: "human-commit",
+                base_ref: "master",
+                explicit_pr: None,
+                commits: &commits,
+                render_opts: &opts,
+                single_commit_policy: &policy,
+                draft: false,
+                saved_backup_path: None,
+                saved_backup_text: None,
+                force: false,
+            },
+        )?;
+        let SyncOutcome::Created { pr_number, .. } = created else {
+            return Err(format!("expected Created, got {created:?}").into());
+        };
+        let (checked, _) = check_pull_request(
+            &forge,
+            &CheckRequest {
+                repo: &repo,
+                head_ref: "human-commit",
+                base_ref: "master",
+                explicit_pr: Some(pr_number),
+                commits: &commits,
+                render_opts: &opts,
+                single_commit_policy: &policy,
+            },
+        )?;
+        assert!(matches!(checked, CheckOutcome::InSync { .. }));
+        Ok(())
+    }
+
+    #[test]
+    fn render_and_sync_inherit_highest_model_per_harness_from_commit_trailers()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let repo = RepoId::parse("nhooey/git-marshal")?;
+        let policy = SingleCommitPolicy::default();
+        let opts = RenderOptions::default();
+
+        // Single commit with Assisted-by trailer.
+        let single = vec![commit_with_trailers(
+            "abcdef1234567",
+            "Add attribution",
+            "Inherit attribution from commits.",
+            vec![("Assisted-by", "antigravity:gemini-4-carbon")],
+        )];
+        let (rendered_single, _) = render_commits(&single, &repo, "master", &opts, &policy)?;
+        assert!(
+            rendered_single
+                .body
+                .ends_with("\nAssisted by antigravity:gemini-4-carbon")
+        );
+        assert!(!rendered_single.body.contains("Assisted-by:"));
+
+        // Multi-commit range with lower and higher tiers: only highest appears in footer.
+        let multi = vec![
+            commit_with_trailers(
+                "1111111111111",
+                "Refactor core",
+                "Extract helper before adding feature.",
+                vec![
+                    ("Multi-commit", "refactor-split"),
+                    ("Assisted-by", "antigravity:gemini-4-hydrogen"),
+                ],
+            ),
+            commit_with_trailers(
+                "2222222222222",
+                "Implement feature",
+                "Build on extracted helper.",
+                vec![("Assisted-by", "antigravity:gemini-4-carbon")],
+            ),
+        ];
+        let (rendered_multi, _) = render_commits(&multi, &repo, "master", &opts, &policy)?;
+        assert!(
+            rendered_multi
+                .body
+                .ends_with("\nAssisted by antigravity:gemini-4-carbon")
+        );
+        assert!(!rendered_multi.body.contains("gemini-4-hydrogen"));
+
+        // Explicit --no-footer omits the inherited line; --footer overrides it.
+        let no_footer_opts = RenderOptions {
+            attribution: AttributionPolicy::None,
+            ..RenderOptions::default()
+        };
+        let (rendered_none, _) =
+            render_commits(&single, &repo, "master", &no_footer_opts, &policy)?;
+        assert!(!rendered_none.body.contains("Assisted by"));
+
+        let custom_opts = RenderOptions {
+            attribution: AttributionPolicy::Custom("Custom footer".to_owned()),
+            ..RenderOptions::default()
+        };
+        let (rendered_custom, _) = render_commits(&single, &repo, "master", &custom_opts, &policy)?;
+        assert!(rendered_custom.body.ends_with("\nCustom footer"));
         Ok(())
     }
 }

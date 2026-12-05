@@ -8,6 +8,7 @@ pub mod body;
 pub mod cli;
 pub mod close;
 pub mod git;
+pub mod prepare_commit_msg;
 pub mod rewrite;
 pub mod stack;
 pub mod status;
