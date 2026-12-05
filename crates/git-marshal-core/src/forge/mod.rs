@@ -1,6 +1,7 @@
 //! Forge domain model, effect trait boundary, in-memory fake, and GitHub
 //! client implementation.
 
+pub mod auth;
 pub mod github;
 
 use std::collections::BTreeMap;

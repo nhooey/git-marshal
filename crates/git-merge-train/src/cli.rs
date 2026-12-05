@@ -2,9 +2,10 @@
 
 use std::path::{Path, PathBuf};
 
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
+use git_marshal_core::forge::auth::AuthFlags;
 
-use crate::executor::{check_secretspec_preflight, post_merge_sync_checkout};
+use crate::executor::{check_merge_auth_preflight, post_merge_sync_checkout};
 use crate::journal::TrainJournal;
 use crate::plan::conflicts::build_conflict_work_file;
 use crate::plan::model::{FactsDocument, MergePlan, TestResults};
@@ -13,6 +14,31 @@ use crate::test_runner::{
     GitWorktreeWorkspace, TestRunnerConfig, TestRunnerError, run_plan_combined_tests,
 };
 
+#[derive(Debug, Clone, Default, Args)]
+struct SecretSpecArgs {
+    /// Path to a SecretSpec TOML file for GitHub token resolution.
+    #[arg(long, global = true)]
+    secretspec_file: Option<PathBuf>,
+
+    /// SecretSpec profile to read when resolving GitHub tokens.
+    #[arg(long, global = true)]
+    secretspec_profile: Option<String>,
+
+    /// SecretSpec secret key name to read (defaults to GITHUB_TOKEN).
+    #[arg(long, global = true)]
+    secretspec_secret: Option<String>,
+}
+
+impl SecretSpecArgs {
+    fn to_auth_flags(&self) -> AuthFlags {
+        AuthFlags {
+            secretspec_file: self.secretspec_file.clone(),
+            secretspec_profile: self.secretspec_profile.clone(),
+            secretspec_secret: self.secretspec_secret.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Parser)]
 #[command(
     name = "git-merge-train",
@@ -20,6 +46,9 @@ use crate::test_runner::{
     about = "Multi-repository merge train planner, combined tester, and resumable landing runner"
 )]
 pub struct Cli {
+    #[command(flatten)]
+    auth: SecretSpecArgs,
+
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -121,6 +150,7 @@ enum JournalCommand {
 #[must_use]
 pub fn run() -> i32 {
     let cli = Cli::parse();
+    let auth_flags = cli.auth.to_auth_flags();
     let Some(command) = cli.command else {
         return 0;
     };
@@ -135,7 +165,14 @@ pub fn run() -> i32 {
             max_tests,
             dry_run,
             workspace,
-        } => run_test(&plan, &test, max_tests, dry_run, workspace.as_deref()),
+        } => run_test(
+            &plan,
+            &test,
+            max_tests,
+            dry_run,
+            workspace.as_deref(),
+            &auth_flags,
+        ),
         Command::SyncCheckout {
             checkout,
             default_branch,
@@ -236,10 +273,11 @@ fn run_test(
     max_tests: usize,
     dry_run: bool,
     workspace_dir: Option<&Path>,
+    auth_flags: &AuthFlags,
 ) -> i32 {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let check_dir = workspace_dir.unwrap_or(&cwd);
-    if let Err(err) = check_secretspec_preflight(check_dir, dry_run) {
+    if let Err(err) = check_merge_auth_preflight(check_dir, dry_run, auth_flags) {
         eprintln!("{err}");
         return 2;
     }

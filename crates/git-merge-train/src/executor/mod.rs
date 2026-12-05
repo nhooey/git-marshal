@@ -5,6 +5,10 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use git_marshal_core::forge::auth::{
+    AuthError, AuthFlags, AuthInputs, AuthPlan, AuthScope, collect_auth_inputs, plan_auth,
+    resolve_github_token,
+};
 use jiff::Timestamp;
 use thiserror::Error;
 
@@ -87,6 +91,8 @@ pub enum ExecutorError {
     PostMergeSync { checkout: String, detail: String },
     #[error("journal error: {0}")]
     Journal(String),
+    #[error("authentication configuration error: {0}")]
+    Auth(String),
 }
 
 /// Effect trait isolating GitHub merge calls, `secretspec` elevation, and git
@@ -147,6 +153,90 @@ pub fn check_secretspec_preflight(
         Err(ExecutorError::MissingSecretSpec(
             workspace_dir.display().to_string(),
         ))
+    }
+}
+
+/// Pure auth planning for read-only merge-train operations (defaults to
+/// `profile = "default"` and honors `GH_TOKEN`/`GITHUB_TOKEN`).
+///
+/// # Errors
+///
+/// Returns [`AuthError`] if a configured TOML file is malformed.
+pub fn plan_read_auth(
+    flags: &AuthFlags,
+    reason: &str,
+    inputs: &AuthInputs,
+) -> Result<AuthPlan, AuthError> {
+    plan_auth(AuthScope::Standard, flags, reason, inputs)
+}
+
+/// Pure auth planning for elevated merge operations (skips everyday env tokens
+/// and defaults to `SECRETSPEC_PROFILE` or `merge_profile = "pull-request-merge"`).
+///
+/// # Errors
+///
+/// Returns [`AuthError`] if a configured TOML file is malformed.
+pub fn plan_merge_auth(
+    flags: &AuthFlags,
+    reason: &str,
+    inputs: &AuthInputs,
+) -> Result<AuthPlan, AuthError> {
+    plan_auth(AuthScope::Merge, flags, reason, inputs)
+}
+
+/// Resolves a GitHub token for read-only merge-train operations.
+///
+/// # Errors
+///
+/// Returns [`AuthError`] if no token source is available or `secretspec` fails.
+pub fn resolve_read_token(
+    flags: &AuthFlags,
+    workspace_dir: &Path,
+    reason: &str,
+    quiet: bool,
+) -> Result<String, AuthError> {
+    resolve_github_token(AuthScope::Standard, flags, workspace_dir, reason, quiet)
+}
+
+/// Resolves an elevated GitHub token for merge operations via SecretSpec.
+///
+/// # Errors
+///
+/// Returns [`AuthError`] if no SecretSpec source is available or `secretspec`
+/// fails.
+pub fn resolve_merge_token(
+    flags: &AuthFlags,
+    workspace_dir: &Path,
+    reason: &str,
+    quiet: bool,
+) -> Result<String, AuthError> {
+    resolve_github_token(AuthScope::Merge, flags, workspace_dir, reason, quiet)
+}
+
+/// Enforces pre-test merge-elevation preflight when `dry_run` is false,
+/// accepting either `<workspace_dir>/secretspec.toml` or a configured/discovered
+/// SecretSpec file resolved by [`plan_merge_auth`].
+///
+/// # Errors
+///
+/// Returns [`ExecutorError::MissingSecretSpec`] when `dry_run` is false and no
+/// SecretSpec file can be resolved, or [`ExecutorError::Auth`] if a config file
+/// is malformed.
+pub fn check_merge_auth_preflight(
+    workspace_dir: &Path,
+    dry_run: bool,
+    flags: &AuthFlags,
+) -> Result<(), ExecutorError> {
+    if dry_run || workspace_dir.join("secretspec.toml").is_file() {
+        return Ok(());
+    }
+    let inputs = collect_auth_inputs(workspace_dir);
+    match plan_merge_auth(flags, "git-merge-train preflight", &inputs) {
+        Ok(AuthPlan::SecretSpec { file, .. }) if file.is_file() => Ok(()),
+        Ok(AuthPlan::SecretSpec { .. } | AuthPlan::EnvVar { .. } | AuthPlan::Missing) => Err(
+            ExecutorError::MissingSecretSpec(workspace_dir.display().to_string()),
+        ),
+        Err(err) => Err(ExecutorError::Auth(err.to_string())),
     }
 }
 
@@ -530,6 +620,80 @@ mod tests {
             "[profiles.pull-request-merge]\n",
         )?;
         assert!(check_secretspec_preflight(dir.path(), false).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn merge_train_auth_separates_read_and_elevated_merge_profiles()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let user_file = PathBuf::from("/home/dev/.config/secretspec/github.toml");
+        let inputs = AuthInputs {
+            gh_token: Some("read-env-token".to_owned()),
+            user_secretspec_path: Some(user_file.clone()),
+            ..AuthInputs::default()
+        };
+
+        assert_eq!(
+            plan_read_auth(&AuthFlags::default(), "git-merge-train plan", &inputs)?,
+            AuthPlan::EnvVar { name: "GH_TOKEN" }
+        );
+
+        let merge_plan = plan_merge_auth(&AuthFlags::default(), "git-merge-train merge", &inputs)?;
+        assert_eq!(
+            merge_plan,
+            AuthPlan::SecretSpec {
+                file: user_file.clone(),
+                profile: "pull-request-merge".to_owned(),
+                secret: "GITHUB_TOKEN".to_owned(),
+                reason: "git-merge-train merge".to_owned(),
+                source: git_marshal_core::forge::auth::AuthSource::UserAutoDiscovery,
+            }
+        );
+
+        let mut env_profile_inputs = inputs;
+        env_profile_inputs.secretspec_profile_env = Some("custom-merge".to_owned());
+        let env_merge_plan = plan_merge_auth(
+            &AuthFlags::default(),
+            "git-merge-train merge",
+            &env_profile_inputs,
+        )?;
+        assert_eq!(
+            env_merge_plan,
+            AuthPlan::SecretSpec {
+                file: user_file,
+                profile: "custom-merge".to_owned(),
+                secret: "GITHUB_TOKEN".to_owned(),
+                reason: "git-merge-train merge".to_owned(),
+                source: git_marshal_core::forge::auth::AuthSource::UserAutoDiscovery,
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn merge_auth_preflight_accepts_explicit_secretspec_file()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let explicit_file = dir.path().join("custom-secretspec.toml");
+        std::fs::write(
+            &explicit_file,
+            "[profiles.pull-request-merge]\nGITHUB_TOKEN = {}\n",
+        )?;
+
+        let flags = AuthFlags {
+            secretspec_file: Some(explicit_file),
+            ..AuthFlags::default()
+        };
+        assert!(check_merge_auth_preflight(dir.path(), false, &flags).is_ok());
+
+        let missing_flags = AuthFlags {
+            secretspec_file: Some(dir.path().join("does-not-exist.toml")),
+            ..AuthFlags::default()
+        };
+        assert!(matches!(
+            check_merge_auth_preflight(dir.path(), false, &missing_flags),
+            Err(ExecutorError::MissingSecretSpec(_))
+        ));
         Ok(())
     }
 
