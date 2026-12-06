@@ -31,6 +31,8 @@ Requirements:
 
 ## Pull request sync CLI (`git-marshal`)
 
+Pass `-C <path>` (repeatable, matching `git -C`) to run any subcommand in another repository or worktree.
+
 - **`git-marshal render`:** renders the pull request title and body from a commit range (unwrapped GFM paragraphs, pinned code links, trailers dropped by default, invisible `pr-body` SHA-256 marker appended, and an `Assisted by <harness>:<model>` footer inherited from the highest-ranked `Assisted-by:` trailer per harness when present) without touching GitHub.
 - **`git-marshal sync`:** creates or updates the open pull request so it mirrors its commits, enforces the single-commit policy unless an allowed `Multi-commit:` trailer is present, verifies read-back, and refuses to overwrite unfolded hand-edited text unless `--dropped-text-saved <file>` or `--force` is passed.
 - **`git-marshal check`:** compares the live pull request against the rendered commit range byte for byte without mutating GitHub.
