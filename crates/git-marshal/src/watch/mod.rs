@@ -173,6 +173,8 @@ pub struct WatchOptions {
     /// Suppress non-terminal initial baseline events (used when re-arming a monitor).
     pub quiet_initial: bool,
     /// Exit cleanly at the end of the first poll cycle that emits one or more events.
+    /// Implies `quiet_initial` so initial arming suppresses non-terminal baseline state
+    /// while already-terminal PRs still emit and exit immediately.
     pub exit_on_event: bool,
     /// Maximum number of poll cycles to run.
     pub max_polls: usize,
@@ -362,8 +364,10 @@ pub fn format_targeted_event_line(
 /// - Deduplicates `targets` while preserving first-seen order.
 /// - Removes each pull request from active polling once it reaches `Merged` or
 ///   `Closed`, exiting once all watched pull requests are terminal.
-/// - When `options.exit_on_event` is `true`, exits cleanly at the end of the
-///   first poll cycle that emits one or more events.
+/// - When `options.exit_on_event` is `true`, implies `quiet_initial` on the
+///   first poll (suppressing non-terminal baseline state while still emitting
+///   already-terminal states) and exits cleanly at the end of the first poll
+///   cycle that emits one or more events.
 ///
 /// # Errors
 ///
@@ -402,7 +406,7 @@ where
             let next =
                 WatchSnapshot::from_pr(&forge.get_pull_request(&target.repo, target.number)?);
             let prev = snapshots.get(&target);
-            let quiet = poll_index == 0 && options.quiet_initial;
+            let quiet = poll_index == 0 && (options.quiet_initial || options.exit_on_event);
             let events = diff_snapshots(prev, &next, quiet);
 
             if !events.is_empty() {
@@ -1006,6 +1010,82 @@ mod tests {
                 }
             )]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn exit_on_event_implies_quiet_initial_for_open_and_terminal_prs() -> TestResult {
+        let pr_open = parse_watch_target("octocat/alpha#10", None)?;
+        let forge_open = SequenceForge::new([(
+            pr_open.clone(),
+            vec![
+                make_pr(&pr_open, PullRequestState::Open, CheckConclusion::Pending),
+                make_pr(&pr_open, PullRequestState::Open, CheckConclusion::Pending),
+                make_pr(&pr_open, PullRequestState::Open, CheckConclusion::Success),
+                make_pr(&pr_open, PullRequestState::Merged, CheckConclusion::Success),
+            ],
+        )]);
+
+        let mut emitted_open = Vec::new();
+        poll_pull_requests(
+            &forge_open,
+            std::slice::from_ref(&pr_open),
+            WatchOptions {
+                quiet_initial: false,
+                exit_on_event: true,
+                max_polls: 10,
+                interval_secs: 0,
+            },
+            |target, event| emitted_open.push((target.clone(), event.clone())),
+        )?;
+
+        // Poll 1 suppresses baseline Open; poll 2 has no change; poll 3 sees check success and exits.
+        assert_eq!(forge_open.polled_targets().len(), 3);
+        assert_eq!(
+            emitted_open,
+            vec![(
+                pr_open,
+                WatchEvent::CheckChanged {
+                    name: "crate-tests".to_owned(),
+                    conclusion: CheckConclusion::Success,
+                }
+            )]
+        );
+
+        // Already-terminal Merged/Closed PRs still emit and exit on poll 1 without explicit quiet_initial.
+        for terminal_state in [PullRequestState::Merged, PullRequestState::Closed] {
+            let pr_done = parse_watch_target("octocat/beta#20", None)?;
+            let forge_done = SequenceForge::new([(
+                pr_done.clone(),
+                vec![make_pr(&pr_done, terminal_state, CheckConclusion::Success)],
+            )]);
+
+            let mut emitted_done = Vec::new();
+            poll_pull_requests(
+                &forge_done,
+                std::slice::from_ref(&pr_done),
+                WatchOptions {
+                    quiet_initial: false,
+                    exit_on_event: true,
+                    max_polls: 10,
+                    interval_secs: 0,
+                },
+                |target, event| emitted_done.push((target.clone(), event.clone())),
+            )?;
+
+            assert_eq!(forge_done.polled_targets().len(), 1);
+            assert_eq!(
+                emitted_done,
+                vec![(
+                    pr_done,
+                    WatchEvent::StateChanged {
+                        state: terminal_state,
+                        is_draft: false,
+                    }
+                )]
+            );
+        }
+
         Ok(())
     }
 }

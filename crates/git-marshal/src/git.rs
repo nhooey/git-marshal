@@ -149,6 +149,64 @@ impl LocalRepo {
         parse_github_remote_url(&url.to_bstring().to_str_lossy())
     }
 
+    /// Resolves the default range base revision for `base_ref..head_ref`.
+    ///
+    /// When `refs/remotes/origin/<base_ref>` exists and is ahead of or diverged
+    /// from local `<base_ref>` (or local `<base_ref>` does not exist), returns
+    /// `origin/<base_ref>` so branches created from `origin/<base_ref>` do not
+    /// pull in upstream commits from a stale local `<base_ref>`.
+    /// When local `<base_ref>` is strictly ahead of `origin/<base_ref>`, or
+    /// diverged with `head_ref` descending only from local `<base_ref>`, keeps
+    /// `base_ref`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GitError::Graph`] if the commit graph cannot be traversed.
+    pub fn resolve_default_range_base(
+        &self,
+        base_ref: &str,
+        head_ref: &str,
+    ) -> Result<String, GitError> {
+        if base_ref.starts_with("origin/") || base_ref.starts_with("refs/") {
+            return Ok(base_ref.to_owned());
+        }
+
+        let remote_full_ref = format!("refs/remotes/origin/{base_ref}");
+        let Ok(remote_id) = self.resolve_commit_id(&remote_full_ref) else {
+            return Ok(base_ref.to_owned());
+        };
+        let remote_short = format!("origin/{base_ref}");
+
+        let Ok(local_id) = self.resolve_commit_id(base_ref) else {
+            return Ok(remote_short);
+        };
+
+        if local_id == remote_id {
+            return Ok(base_ref.to_owned());
+        }
+
+        // `origin/<base>` is ahead of stale local `<base>`.
+        if self.is_ancestor(local_id, remote_id)? {
+            return Ok(remote_short);
+        }
+
+        // Local `<base>` is strictly ahead of `origin/<base>`.
+        if self.is_ancestor(remote_id, local_id)? {
+            return Ok(base_ref.to_owned());
+        }
+
+        // Local `<base>` and `origin/<base>` diverged.
+        // Keep local `<base>` only if `head_ref` descends from local `<base>` and not `origin/<base>`.
+        if let Ok(head_id) = self.resolve_commit_id(head_ref)
+            && self.is_ancestor(local_id, head_id)?
+            && !self.is_ancestor(remote_id, head_id)?
+        {
+            return Ok(base_ref.to_owned());
+        }
+
+        Ok(remote_short)
+    }
+
     /// Reads all commits reachable from `head_rev` but not from `base_rev`,
     /// ordered oldest-first.
     ///
@@ -193,6 +251,28 @@ impl LocalRepo {
             .rev()
             .map(|id| self.read_commit(id))
             .collect()
+    }
+
+    fn is_ancestor(
+        &self,
+        ancestor: gix::ObjectId,
+        descendant: gix::ObjectId,
+    ) -> Result<bool, GitError> {
+        if ancestor == descendant {
+            return Ok(true);
+        }
+        let walk = self
+            .repo
+            .rev_walk([descendant])
+            .all()
+            .map_err(|err| GitError::Graph(err.to_string()))?;
+        for entry in walk {
+            let info = entry.map_err(|err| GitError::Graph(err.to_string()))?;
+            if info.id == ancestor {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     fn resolve_commit_id(&self, rev: &str) -> Result<gix::ObjectId, GitError> {
@@ -304,6 +384,111 @@ mod tests {
         assert_eq!(commits[0].subject, "First feature commit");
         assert_eq!(commits[1].subject, "Second feature commit");
         assert_eq!(commits[1].trailers.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_default_range_base_prefers_origin_when_local_base_is_stale_with_merges()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let origin_dir = tempfile::tempdir()?;
+        let clone_dir = tempfile::tempdir()?;
+
+        let run_in = |dir: &Path, args: &[&str]| -> Result<(), Box<dyn std::error::Error>> {
+            let status = Command::new("git")
+                .current_dir(dir)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .args(args)
+                .status()?;
+            if !status.success() {
+                return Err(format!("git {args:?} failed").into());
+            }
+            Ok(())
+        };
+
+        // Initialize origin with initial commit on master.
+        run_in(origin_dir.path(), &["init", "-b", "master"])?;
+        std::fs::write(origin_dir.path().join("base.txt"), "v1\n")?;
+        run_in(origin_dir.path(), &["add", "base.txt"])?;
+        run_in(origin_dir.path(), &["commit", "-m", "Initial commit"])?;
+
+        // Clone into local repo (local master == origin/master).
+        run_in(
+            clone_dir.path(),
+            &["clone", &origin_dir.path().to_string_lossy(), "."],
+        )?;
+
+        // Clean repo: local master == origin/master -> keeps "master".
+        let local_clean = LocalRepo::discover(clone_dir.path())?;
+        assert_eq!(
+            local_clean.resolve_default_range_base("master", "master")?,
+            "master"
+        );
+
+        // Advance origin/master with a merge commit (simulating a merged PR).
+        run_in(origin_dir.path(), &["checkout", "-b", "upstream-pr"])?;
+        std::fs::write(origin_dir.path().join("upstream.txt"), "pr\n")?;
+        run_in(origin_dir.path(), &["add", "upstream.txt"])?;
+        run_in(origin_dir.path(), &["commit", "-m", "Upstream change"])?;
+        run_in(origin_dir.path(), &["checkout", "master"])?;
+        run_in(
+            origin_dir.path(),
+            &["merge", "--no-ff", "upstream-pr", "-m", "Merge PR #1"],
+        )?;
+
+        // Fetch in clone without updating local master, then branch off origin/master.
+        run_in(clone_dir.path(), &["fetch", "origin"])?;
+        run_in(
+            clone_dir.path(),
+            &["checkout", "-b", "feat", "origin/master"],
+        )?;
+        std::fs::write(clone_dir.path().join("feat.txt"), "feature\n")?;
+        run_in(clone_dir.path(), &["add", "feat.txt"])?;
+        run_in(clone_dir.path(), &["commit", "-m", "Add feature"])?;
+
+        let local = LocalRepo::discover(clone_dir.path())?;
+        let resolved_base = local.resolve_default_range_base("master", "feat")?;
+        assert_eq!(resolved_base, "origin/master");
+
+        let commits = local.read_commit_range(&resolved_base, "feat")?;
+        assert_eq!(commits.len(), 1);
+        assert_eq!(commits[0].subject, "Add feature");
+        assert_eq!(commits[0].parents.len(), 1);
+
+        // Diverged local master while feat descends from origin/master -> still prefers origin/master.
+        run_in(clone_dir.path(), &["checkout", "master"])?;
+        std::fs::write(clone_dir.path().join("stray.txt"), "stray\n")?;
+        run_in(clone_dir.path(), &["add", "stray.txt"])?;
+        run_in(clone_dir.path(), &["commit", "-m", "Stray local commit"])?;
+        run_in(clone_dir.path(), &["checkout", "feat"])?;
+
+        let local_diverged = LocalRepo::discover(clone_dir.path())?;
+        assert_eq!(
+            local_diverged.resolve_default_range_base("master", "feat")?,
+            "origin/master"
+        );
+
+        // Local branch ahead of origin/master with feature off local master -> keeps "master".
+        run_in(clone_dir.path(), &["checkout", "master"])?;
+        run_in(clone_dir.path(), &["reset", "--hard", "origin/master"])?;
+        std::fs::write(clone_dir.path().join("local-base.txt"), "local\n")?;
+        run_in(clone_dir.path(), &["add", "local-base.txt"])?;
+        run_in(clone_dir.path(), &["commit", "-m", "Local base commit"])?;
+        run_in(clone_dir.path(), &["checkout", "-b", "stacked-feat"])?;
+        std::fs::write(clone_dir.path().join("stacked.txt"), "stacked\n")?;
+        run_in(clone_dir.path(), &["add", "stacked.txt"])?;
+        run_in(clone_dir.path(), &["commit", "-m", "Stacked feature"])?;
+
+        let local_ahead = LocalRepo::discover(clone_dir.path())?;
+        assert_eq!(
+            local_ahead.resolve_default_range_base("master", "stacked-feat")?,
+            "master"
+        );
+        let stacked_commits = local_ahead.read_commit_range("master", "stacked-feat")?;
+        assert_eq!(stacked_commits.len(), 1);
+        assert_eq!(stacked_commits[0].subject, "Stacked feature");
         Ok(())
     }
 }

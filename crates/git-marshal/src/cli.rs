@@ -211,7 +211,8 @@ enum Command {
         #[arg(long)]
         quiet_initial: bool,
 
-        /// Exit cleanly at the end of the first poll cycle that emits one or more events.
+        /// Exit cleanly at the end of the first poll cycle that emits one or more events
+        /// (implies `--quiet-initial` so non-terminal baseline state does not trigger an immediate exit).
         #[arg(long)]
         exit_on_event: bool,
 
@@ -355,7 +356,7 @@ struct CommonSyncArgs {
     #[arg(long)]
     pr: Option<u64>,
 
-    /// Explicit commit range `<a>..<b>` (defaults to `<base>..<head>`).
+    /// Explicit commit range `<a>..<b>` (defaults to `<base>..<head>`, preferring `origin/<base>` when ahead of or diverged from local `<base>`).
     #[arg(long)]
     range: Option<String>,
 
@@ -1443,7 +1444,12 @@ fn load_git_context(args: &CommonSyncArgs) -> Result<GitContext, String> {
             .split_once("..")
             .map(|(a, b)| (a.to_owned(), b.to_owned()))
             .ok_or_else(|| format!("--range takes <a>..<b>, not {raw}"))?,
-        None => (base_ref.clone(), head_ref.clone()),
+        None => {
+            let resolved_base = local
+                .resolve_default_range_base(&base_ref, &head_ref)
+                .map_err(|err| err.to_string())?;
+            (resolved_base, head_ref.clone())
+        }
     };
 
     let commits = local
