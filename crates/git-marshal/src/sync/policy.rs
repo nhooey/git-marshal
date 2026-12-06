@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use comrak::nodes::{AstNode, NodeValue};
 use comrak::{Arena, Options, parse_document};
-use git_marshal_core::commit::Trailer;
+use git_marshal_core::commit::{Trailer, detect_hard_wrapped_lines};
 
 use crate::sync::fold::plain_text;
 
@@ -234,6 +234,45 @@ pub fn range_problems(commits: &[RangeCommit]) -> Vec<String> {
         });
 
     fixups.chain(merges).collect()
+}
+
+/// Checks every commit in `commits` for mid-sentence hard-wrapped prose lines
+/// in its commit body, returning one report per offending commit.
+#[must_use]
+pub fn hard_wrap_problems(commits: &[RangeCommit]) -> Vec<String> {
+    commits
+        .iter()
+        .filter_map(|commit| {
+            let body = commit.body.as_deref()?;
+            let violations = detect_hard_wrapped_lines(body);
+            if violations.is_empty() {
+                return None;
+            }
+            let detail = violations
+                .iter()
+                .map(|v| {
+                    format!(
+                        "  body line {} -> {}:\n    {}: {:?}\n    {}: {:?}",
+                        v.line, v.next_line, v.line, v.text, v.next_line, v.next_text
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            Some(format!(
+                "commit {} has manually hard-wrapped prose in its commit body:\n{detail}",
+                short_sha(&commit.sha)
+            ))
+        })
+        .collect()
+}
+
+/// Formats hard-wrap problems with actionable remediation instructions.
+#[must_use]
+pub fn format_hard_wrap_error(problems: &[String]) -> String {
+    format!(
+        "{}\nUnwrap paragraphs onto a single line each, or use one sentence per line.",
+        problems.join("\n")
+    )
 }
 
 /// Evaluates the single-commit policy for `commits` against `base_branch`.

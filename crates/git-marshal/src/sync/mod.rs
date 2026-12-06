@@ -18,8 +18,8 @@ use crate::sync::plan::{
     format_drift_report, format_refusal, is_in_sync, plan_sync, save_command,
 };
 use crate::sync::policy::{
-    MultiCommitVerdict, RangeCommit, SingleCommitPolicy, TrailerPolicy, kept_trailers, lead_commit,
-    multi_commit_verdict, range_problems,
+    MultiCommitVerdict, RangeCommit, SingleCommitPolicy, TrailerPolicy, format_hard_wrap_error,
+    hard_wrap_problems, kept_trailers, lead_commit, multi_commit_verdict, range_problems,
 };
 
 /// How the pull request attribution footer line is chosen.
@@ -93,6 +93,8 @@ pub enum SyncError {
     #[error("refused commit range:\n{0}")]
     InvalidRange(String),
     #[error("{0}")]
+    HardWrappedBody(String),
+    #[error("{0}")]
     SingleCommitRefused(String),
     #[error("pull request did not read back as sent after sync")]
     ReadBackMismatch,
@@ -106,7 +108,7 @@ impl SyncError {
     pub const fn exit_code(&self) -> i32 {
         match self {
             Self::ReadBackMismatch | Self::Forge(_) => 1,
-            Self::EmptyRange | Self::InvalidRange(_) => 2,
+            Self::EmptyRange | Self::InvalidRange(_) | Self::HardWrappedBody(_) => 2,
             Self::SingleCommitRefused(_) => 4,
         }
     }
@@ -224,6 +226,7 @@ pub fn check_pull_request<F: Forge>(
         request.render_opts,
         request.single_commit_policy,
     )?;
+    validate_commit_bodies(request.commits)?;
 
     let live_pr = resolve_target_pr(forge, request.repo, request.head_ref, request.explicit_pr)?;
     let Some(pr) = live_pr else {
@@ -299,6 +302,7 @@ pub fn sync_pull_request<F: Forge>(
         request.render_opts,
         request.single_commit_policy,
     )?;
+    validate_commit_bodies(request.commits)?;
 
     let existing = resolve_target_pr(forge, request.repo, request.head_ref, request.explicit_pr)?;
     let live_snapshot = existing.as_ref().map(|pr| RenderedPr {
@@ -404,6 +408,17 @@ pub fn sync_pull_request<F: Forge>(
     }
 }
 
+fn validate_commit_bodies(commits: &[RangeCommit]) -> Result<(), SyncError> {
+    let problems = hard_wrap_problems(commits);
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(SyncError::HardWrappedBody(format_hard_wrap_error(
+            &problems,
+        )))
+    }
+}
+
 fn resolve_target_pr<F: Forge>(
     forge: &F,
     repo: &RepoId,
@@ -461,7 +476,7 @@ mod tests {
         let commits = vec![one_commit(
             "abcdef1234567",
             "Add sync subcommand",
-            "Explain sync in\n`crates/git-marshal/src/sync/mod.rs:1`.",
+            "Explain sync in `crates/git-marshal/src/sync/mod.rs:1`.",
         )];
         let opts = RenderOptions::default();
         let policy = SingleCommitPolicy::default();
@@ -698,6 +713,103 @@ mod tests {
         };
         let (rendered_custom, _) = render_commits(&single, &repo, "master", &custom_opts, &policy)?;
         assert!(rendered_custom.body.ends_with("\nCustom footer"));
+        Ok(())
+    }
+
+    #[test]
+    fn check_and_sync_reject_hard_wrapped_prose_before_touching_forge()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let repo = RepoId::parse("nhooey/git-marshal")?;
+        let mut forge = FakeForge::new();
+        let commits = vec![one_commit(
+            "abcdef1234567",
+            "Add wrapped body",
+            "This paragraph is manually wrapped at seventy-two columns\nacross two lines without ending a sentence.",
+        )];
+        let opts = RenderOptions::default();
+        let policy = SingleCommitPolicy::default();
+
+        let Err(check_err) = check_pull_request(
+            &forge,
+            &CheckRequest {
+                repo: &repo,
+                head_ref: "wrapped-branch",
+                base_ref: "master",
+                explicit_pr: None,
+                commits: &commits,
+                render_opts: &opts,
+                single_commit_policy: &policy,
+            },
+        ) else {
+            return Err("expected check to reject hard-wrapped prose".into());
+        };
+        assert_eq!(check_err.exit_code(), 2);
+        let check_msg = check_err.to_string();
+        assert!(check_msg.contains("body line 1 -> 2"));
+        assert!(check_msg.contains("Unwrap paragraphs"));
+        assert!(check_msg.contains("one sentence per line"));
+
+        let Err(sync_err) = sync_pull_request(
+            &mut forge,
+            &SyncRequest {
+                repo: &repo,
+                head_ref: "wrapped-branch",
+                base_ref: "master",
+                explicit_pr: None,
+                commits: &commits,
+                render_opts: &opts,
+                single_commit_policy: &policy,
+                draft: false,
+                saved_backup_path: None,
+                saved_backup_text: None,
+                force: false,
+            },
+        ) else {
+            return Err("expected sync to reject hard-wrapped prose".into());
+        };
+        assert_eq!(sync_err.exit_code(), 2);
+        let sync_msg = sync_err.to_string();
+        assert!(sync_msg.contains("body line 1 -> 2"));
+        assert!(sync_msg.contains("Unwrap paragraphs"));
+        assert!(forge.list_open_pull_requests(&repo)?.is_empty());
+
+        Ok(())
+    }
+
+    #[test]
+    fn sync_rejects_hard_wrapped_bullet_continuation() -> Result<(), Box<dyn std::error::Error>> {
+        let repo = RepoId::parse("nhooey/git-marshal")?;
+        let mut forge = FakeForge::new();
+        let commits = vec![one_commit(
+            "1234567890abc",
+            "Add wrapped bullet",
+            "- First bullet wraps onto\n  a second indented line.",
+        )];
+        let opts = RenderOptions::default();
+        let policy = SingleCommitPolicy::default();
+
+        let Err(err) = sync_pull_request(
+            &mut forge,
+            &SyncRequest {
+                repo: &repo,
+                head_ref: "wrapped-bullet",
+                base_ref: "master",
+                explicit_pr: None,
+                commits: &commits,
+                render_opts: &opts,
+                single_commit_policy: &policy,
+                draft: false,
+                saved_backup_path: None,
+                saved_backup_text: None,
+                force: false,
+            },
+        ) else {
+            return Err("expected sync to reject hard-wrapped bullet".into());
+        };
+        assert!(matches!(err, SyncError::HardWrappedBody(_)));
+        assert!(err.to_string().contains("body line 1 -> 2"));
+        assert!(forge.list_open_pull_requests(&repo)?.is_empty());
+
         Ok(())
     }
 }
