@@ -34,7 +34,9 @@ use crate::sync::{
     AttributionPolicy, CheckOutcome, CheckRequest, RenderOptions, SyncOutcome, SyncRequest,
     check_pull_request, render_commits, sync_pull_request,
 };
-use crate::watch::{format_event_line, poll_pull_request};
+use crate::watch::{
+    WatchOptions, format_targeted_event_line, parse_watch_targets, poll_pull_requests,
+};
 
 #[derive(Debug, Clone, Default, Args)]
 struct SecretSpecArgs {
@@ -184,19 +186,23 @@ enum Command {
         format: StatusFormatArg,
     },
 
-    /// Poll a pull request for check, comment, review-thread, and state changes.
+    /// Poll one or more pull requests for check, comment, review-thread, and state changes.
     Watch {
-        /// Repository slug (`owner/name`; defaults to `origin`).
+        /// Default repository slug (`owner/name`; defaults to `origin`) for bare PR numbers.
         #[arg(long)]
         repo: Option<String>,
 
-        /// Pull request number.
-        #[arg(long)]
-        pr: u64,
+        /// Pull request target (`<num>`, `<owner>/<repo>#<num>`, or PR URL); repeatable.
+        #[arg(long = "pr", required = true)]
+        prs: Vec<String>,
 
-        /// Suppress initial baseline events (used when re-arming a monitor).
+        /// Suppress non-terminal initial baseline events (used when re-arming a monitor).
         #[arg(long)]
         quiet_initial: bool,
+
+        /// Exit cleanly at the end of the first poll cycle that emits one or more events.
+        #[arg(long)]
+        exit_on_event: bool,
 
         /// Seconds between polls.
         #[arg(long, default_value_t = 30)]
@@ -452,14 +458,16 @@ pub fn run() -> i32 {
         }
         Command::Watch {
             repo,
-            pr,
+            prs,
             quiet_initial,
+            exit_on_event,
             interval,
             max_polls,
         } => run_watch(
             repo.as_deref(),
-            pr,
+            &prs,
             quiet_initial,
+            exit_on_event,
             interval,
             max_polls,
             &auth_flags,
@@ -1024,28 +1032,33 @@ fn run_status(
 
 fn run_watch(
     repo_arg: Option<&str>,
-    pr_raw: u64,
+    pr_args: &[String],
     quiet_initial: bool,
+    exit_on_event: bool,
     interval: u64,
     max_polls: usize,
     auth_flags: &AuthFlags,
 ) -> i32 {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let repo = match resolve_repo_arg(repo_arg) {
-        Ok(repo) => repo,
-        Err(msg) => {
-            eprintln!("{msg}");
-            return 2;
-        }
+    let default_repo = match repo_arg {
+        Some(slug) => match RepoId::parse(slug) {
+            Ok(repo) => Some(repo),
+            Err(err) => {
+                eprintln!("{err}");
+                return 2;
+            }
+        },
+        None => resolve_repo_arg(None).ok(),
     };
-    let number = match PrNumber::new(pr_raw) {
-        Ok(number) => number,
+    let targets = match parse_watch_targets(pr_args, default_repo.as_ref()) {
+        Ok(targets) => targets,
         Err(err) => {
             eprintln!("{err}");
             return 2;
         }
     };
-    let reason = format!("git-marshal watch {repo}#{pr_raw}");
+    let reason_targets: Vec<String> = targets.iter().map(ToString::to_string).collect();
+    let reason = format!("git-marshal watch {}", reason_targets.join(", "));
     let forge = match build_github_forge(auth_flags, &cwd, &reason, false) {
         Ok(forge) => forge,
         Err(msg) => {
@@ -1054,17 +1067,18 @@ fn run_watch(
         }
     };
 
-    match poll_pull_request(
-        &forge,
-        &repo,
-        number,
+    let multi_pr = targets.len() > 1;
+    let options = WatchOptions {
         quiet_initial,
+        exit_on_event,
         max_polls,
-        interval,
-        |event| {
-            println!("{}", format_event_line(event));
-        },
-    ) {
+        interval_secs: interval,
+    };
+
+    match poll_pull_requests(&forge, &targets, options, |target, event| {
+        println!("{}", format_targeted_event_line(target, event, multi_pr));
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+    }) {
         Ok(_) => 0,
         Err(err) => {
             eprintln!("{err}");
@@ -1498,4 +1512,62 @@ fn build_github_forge(
     let token = resolve_github_token(AuthScope::Standard, auth_flags, &repo_root, reason, quiet)
         .map_err(|err| err.to_string())?;
     GitHubForge::from_token(token).map_err(|err| err.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn watch_cli_parses_single_and_repeatable_pr_targets_and_exit_on_event()
+    -> Result<(), clap::Error> {
+        let single = Cli::try_parse_from(["git-marshal", "watch", "--pr", "12"])?;
+        assert!(matches!(
+            single.command,
+            Some(Command::Watch {
+                repo: None,
+                ref prs,
+                quiet_initial: false,
+                exit_on_event: false,
+                interval: 30,
+                max_polls: 60,
+            }) if prs == &vec!["12".to_owned()]
+        ));
+
+        let multi = Cli::try_parse_from([
+            "git-marshal",
+            "watch",
+            "--repo",
+            "octocat/alpha",
+            "--pr",
+            "12",
+            "--pr",
+            "octocat/beta#34",
+            "--pr",
+            "https://github.com/octocat/gamma/pull/56",
+            "--quiet-initial",
+            "--exit-on-event",
+            "--interval",
+            "15",
+            "--max-polls",
+            "10",
+        ])?;
+        assert!(matches!(
+            multi.command,
+            Some(Command::Watch {
+                repo: Some(ref repo),
+                ref prs,
+                quiet_initial: true,
+                exit_on_event: true,
+                interval: 15,
+                max_polls: 10,
+            }) if repo == "octocat/alpha"
+                && prs == &vec![
+                    "12".to_owned(),
+                    "octocat/beta#34".to_owned(),
+                    "https://github.com/octocat/gamma/pull/56".to_owned(),
+                ]
+        ));
+        Ok(())
+    }
 }
