@@ -3,6 +3,7 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+use clap::builder::{OsStringValueParser, TypedValueParser as _};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use git_marshal_core::forge::auth::{AuthFlags, AuthScope, resolve_github_token};
 use git_marshal_core::forge::github::GitHubForge;
@@ -70,6 +71,16 @@ impl SecretSpecArgs {
     about = "Pull request sync, rewrite, close, single-commit restacking, and status tooling"
 )]
 pub struct Cli {
+    /// Run as if git-marshal was started in `<PATH>` instead of the current working directory.
+    /// May be repeated; each non-absolute path is interpreted relative to the preceding one.
+    #[arg(
+        short = 'C',
+        value_name = "PATH",
+        global = true,
+        value_parser = OsStringValueParser::new().map(PathBuf::from)
+    )]
+    directory: Vec<PathBuf>,
+
     #[command(flatten)]
     auth: SecretSpecArgs,
 
@@ -397,6 +408,10 @@ enum StatusFormatArg {
 #[must_use]
 pub fn run() -> i32 {
     let cli = Cli::parse();
+    if let Err(err) = apply_working_directories(&cli.directory) {
+        eprintln!("{err}");
+        return 2;
+    }
     let auth_flags = cli.auth.to_auth_flags();
     let Some(command) = cli.command else {
         return 0;
@@ -1499,6 +1514,17 @@ fn read_preference_files(skill: &str, project_dir: &Path) -> Vec<String> {
         .collect()
 }
 
+fn apply_working_directories(dirs: &[PathBuf]) -> Result<(), String> {
+    for dir in dirs {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        std::env::set_current_dir(dir)
+            .map_err(|err| format!("cannot change to '{}': {err}", dir.display()))?;
+    }
+    Ok(())
+}
+
 fn build_github_forge(
     auth_flags: &AuthFlags,
     project_dir: &Path,
@@ -1567,6 +1593,59 @@ mod tests {
                     "octocat/beta#34".to_owned(),
                     "https://github.com/octocat/gamma/pull/56".to_owned(),
                 ]
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn global_c_flag_parses_before_after_and_repeated() -> Result<(), clap::Error> {
+        let before = Cli::try_parse_from(["git-marshal", "-C", "/tmp/repo", "status"])?;
+        assert_eq!(before.directory, vec![PathBuf::from("/tmp/repo")]);
+        assert!(matches!(before.command, Some(Command::Status { .. })));
+
+        let sync = Cli::try_parse_from(["git-marshal", "-C", "/tmp/repo", "sync", "--draft"])?;
+        assert_eq!(sync.directory, vec![PathBuf::from("/tmp/repo")]);
+        assert!(matches!(
+            sync.command,
+            Some(Command::Sync { draft: true, .. })
+        ));
+
+        let after = Cli::try_parse_from(["git-marshal", "status", "-C", "/tmp/repo"])?;
+        assert_eq!(after.directory, vec![PathBuf::from("/tmp/repo")]);
+        assert!(matches!(after.command, Some(Command::Status { .. })));
+
+        let attached = Cli::try_parse_from(["git-marshal", "-C/tmp/attached", "render"])?;
+        assert_eq!(attached.directory, vec![PathBuf::from("/tmp/attached")]);
+        assert!(matches!(attached.command, Some(Command::Render(_))));
+
+        let repeated = Cli::try_parse_from([
+            "git-marshal",
+            "-C",
+            "/first",
+            "-C",
+            "second",
+            "-C",
+            "",
+            "stack",
+            "status",
+            "--plan",
+            "plan.json",
+            "--journal",
+            "journal.jsonl",
+        ])?;
+        assert_eq!(
+            repeated.directory,
+            vec![
+                PathBuf::from("/first"),
+                PathBuf::from("second"),
+                PathBuf::from(""),
+            ]
+        );
+        assert!(matches!(
+            repeated.command,
+            Some(Command::Stack {
+                action: StackCommand::Status { .. }
+            })
         ));
         Ok(())
     }
