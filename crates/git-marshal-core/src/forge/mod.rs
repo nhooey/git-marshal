@@ -161,12 +161,66 @@ pub enum ForgeError {
     InvalidRepoId(String),
     #[error("pull request {repo} {number} not found")]
     NotFound { repo: RepoId, number: PrNumber },
+    #[error("GitHub authentication/authorization error: {0}")]
+    Auth(String),
     #[error("GitHub API error: {0}")]
     Api(String),
     #[error("GraphQL errors: {0}")]
     GraphQl(String),
     #[error("invalid response from forge: {0}")]
     InvalidResponse(String),
+}
+
+impl ForgeError {
+    /// Returns `true` when this error is likely transient (such as a network
+    /// blip, HTTP 5xx, rate limit, or transient GraphQL backend failure) and
+    /// safe for a polling loop to retry with bounded backoff.
+    ///
+    /// Permanent errors such as invalid repository slugs, missing pull
+    /// requests, authentication/authorization failures, and GraphQL resolution
+    /// failures return `false`.
+    #[must_use]
+    pub fn is_transient(&self) -> bool {
+        match self {
+            Self::InvalidRepoId(_) | Self::NotFound { .. } | Self::Auth(_) => false,
+            Self::Api(message) => !is_permanent_api_message(message),
+            Self::GraphQl(message) => !is_permanent_graphql_message(message),
+            Self::InvalidResponse(_) => true,
+        }
+    }
+}
+
+fn is_permanent_api_message(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("rate limit") || lower.contains("abuse") {
+        return false;
+    }
+    lower.contains("bad credentials")
+        || lower.contains("unauthorized")
+        || lower.contains("http 401")
+        || lower.contains("http 403")
+        || lower.contains("http 404")
+        || lower.contains("http 422")
+        || lower.contains("resource not accessible")
+        || lower.contains("requires authentication")
+        || lower.contains("must have admin rights")
+        || lower.contains("failed to parse uri")
+        || lower.contains("invalid header value")
+}
+
+fn is_permanent_graphql_message(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("rate limit") || lower.contains("abuse") {
+        return false;
+    }
+    lower.contains("could not resolve to a pullrequest")
+        || lower.contains("could not resolve to a repository")
+        || lower.contains("bad credentials")
+        || lower.contains("unauthorized")
+        || lower.contains("forbidden")
+        || lower.contains("resource not accessible")
+        || lower.contains("requires authentication")
+        || lower.contains("not_found")
 }
 
 /// Effect trait isolating all forge reads (`&self`) and mutations (`&mut self`)
@@ -450,6 +504,58 @@ mod tests {
         let comment = forge.add_comment(&repo, created.number, "Superseded")?;
         assert_eq!(comment.body, "Superseded");
         assert_eq!(forge.recorded_actions().len(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn classifies_transient_and_permanent_forge_errors() -> Result<(), ForgeError> {
+        let repo = RepoId::parse("nhooey/git-marshal")?;
+        let number =
+            PrNumber::new(1).map_err(|err| ForgeError::InvalidResponse(err.to_string()))?;
+
+        // Transient errors safe to retry with backoff.
+        assert!(
+            ForgeError::GraphQl(
+                "A query attribute must be specified and must be a string.".to_owned()
+            )
+            .is_transient()
+        );
+        assert!(
+            ForgeError::GraphQl("Something went wrong while executing your query.".to_owned())
+                .is_transient()
+        );
+        assert!(ForgeError::Api("HTTP 502: Bad Gateway".to_owned()).is_transient());
+        assert!(ForgeError::Api("HTTP 403: API rate limit exceeded".to_owned()).is_transient());
+        assert!(
+            ForgeError::Api("Hyper Error: connection closed before message completed".to_owned())
+                .is_transient()
+        );
+        assert!(
+            ForgeError::InvalidResponse(
+                "GraphQL response contained neither data nor errors".into()
+            )
+            .is_transient()
+        );
+
+        // Permanent errors that must fail fast.
+        assert!(!ForgeError::InvalidRepoId("bad".to_owned()).is_transient());
+        assert!(!ForgeError::NotFound { repo, number }.is_transient());
+        assert!(!ForgeError::Auth("HTTP 401: Bad credentials".to_owned()).is_transient());
+        assert!(!ForgeError::Api("HTTP 401: Bad credentials".to_owned()).is_transient());
+        assert!(
+            !ForgeError::Api("HTTP 403: Resource not accessible by personal access token".into())
+                .is_transient()
+        );
+        assert!(
+            !ForgeError::GraphQl(
+                "Could not resolve to a PullRequest with the number of 999.".into()
+            )
+            .is_transient()
+        );
+        assert!(
+            !ForgeError::GraphQl("Resource not accessible by personal access token".into())
+                .is_transient()
+        );
         Ok(())
     }
 }
