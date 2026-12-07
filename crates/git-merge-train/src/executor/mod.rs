@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use git_marshal_core::forge::auth::{
-    AuthError, AuthFlags, AuthInputs, AuthPlan, AuthScope, collect_auth_inputs, plan_auth,
-    resolve_github_token,
+    AuthError, AuthFlags, AuthInputs, AuthPlan, AuthScope, AuthSource, collect_auth_inputs,
+    plan_auth, resolve_github_token, secretspec_declares_secret,
 };
 use jiff::Timestamp;
 use thiserror::Error;
@@ -213,29 +213,62 @@ pub fn resolve_merge_token(
     resolve_github_token(AuthScope::Merge, flags, workspace_dir, reason, quiet)
 }
 
-/// Enforces pre-test merge-elevation preflight when `dry_run` is false,
-/// accepting either `<workspace_dir>/secretspec.toml` or a configured/discovered
-/// SecretSpec file resolved by [`plan_merge_auth`].
+/// Enforces pre-test merge-elevation preflight when `dry_run` is false by
+/// evaluating [`plan_merge_auth`] and verifying that the resolved SecretSpec
+/// file exists (and, when auto-discovered, declares `[profiles.<merge_profile>].<secret>`).
 ///
 /// # Errors
 ///
 /// Returns [`ExecutorError::MissingSecretSpec`] when `dry_run` is false and no
-/// SecretSpec file can be resolved, or [`ExecutorError::Auth`] if a config file
-/// is malformed.
+/// valid SecretSpec file can be resolved, or [`ExecutorError::Auth`] if a
+/// configuration file is malformed.
 pub fn check_merge_auth_preflight(
     workspace_dir: &Path,
     dry_run: bool,
     flags: &AuthFlags,
 ) -> Result<(), ExecutorError> {
-    if dry_run || workspace_dir.join("secretspec.toml").is_file() {
+    if dry_run {
         return Ok(());
     }
     let inputs = collect_auth_inputs(workspace_dir);
-    match plan_merge_auth(flags, "git-merge-train preflight", &inputs) {
-        Ok(AuthPlan::SecretSpec { file, .. }) if file.is_file() => Ok(()),
-        Ok(AuthPlan::SecretSpec { .. } | AuthPlan::EnvVar { .. } | AuthPlan::Missing) => Err(
-            ExecutorError::MissingSecretSpec(workspace_dir.display().to_string()),
-        ),
+    validate_merge_auth_preflight(workspace_dir, flags, &inputs, |path| {
+        std::fs::read_to_string(path).ok()
+    })
+}
+
+fn validate_merge_auth_preflight(
+    workspace_dir: &Path,
+    flags: &AuthFlags,
+    inputs: &AuthInputs,
+    read_file: impl Fn(&Path) -> Option<String>,
+) -> Result<(), ExecutorError> {
+    match plan_merge_auth(flags, "git-merge-train preflight", inputs) {
+        Ok(AuthPlan::SecretSpec {
+            file,
+            profile,
+            secret,
+            source,
+            ..
+        }) => {
+            let Some(contents) = read_file(&file) else {
+                return Err(ExecutorError::MissingSecretSpec(
+                    workspace_dir.display().to_string(),
+                ));
+            };
+            let is_auto_discovered = matches!(
+                source,
+                AuthSource::ProjectAutoDiscovery | AuthSource::UserAutoDiscovery
+            );
+            if is_auto_discovered && !secretspec_declares_secret(&contents, &profile, &secret) {
+                return Err(ExecutorError::MissingSecretSpec(
+                    workspace_dir.display().to_string(),
+                ));
+            }
+            Ok(())
+        }
+        Ok(AuthPlan::EnvVar { .. } | AuthPlan::Missing) => Err(ExecutorError::MissingSecretSpec(
+            workspace_dir.display().to_string(),
+        )),
         Err(err) => Err(ExecutorError::Auth(err.to_string())),
     }
 }
@@ -626,7 +659,7 @@ mod tests {
     #[test]
     fn merge_train_auth_separates_read_and_elevated_merge_profiles()
     -> Result<(), Box<dyn std::error::Error>> {
-        let user_file = PathBuf::from("/home/dev/.config/secretspec/github.toml");
+        let user_file = PathBuf::from("/example/home/.config/secretspec/github.toml");
         let inputs = AuthInputs {
             gh_token: Some("read-env-token".to_owned()),
             user_secretspec_path: Some(user_file.clone()),
@@ -693,6 +726,65 @@ mod tests {
         assert!(matches!(
             check_merge_auth_preflight(dir.path(), false, &missing_flags),
             Err(ExecutorError::MissingSecretSpec(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn merge_auth_preflight_rejects_unrelated_secretspec_and_malformed_project_config()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+
+        // Unrelated project secretspec.toml (omits merge profile / GITHUB_TOKEN) must fail.
+        let unrelated_inputs = AuthInputs {
+            project_secretspec: Some((
+                dir.path().join("secretspec.toml"),
+                "[profiles.default]\nDATABASE_URL = {}\n".to_owned(),
+            )),
+            ..AuthInputs::default()
+        };
+        assert!(matches!(
+            validate_merge_auth_preflight(
+                dir.path(),
+                &AuthFlags::default(),
+                &unrelated_inputs,
+                |_| { Some("[profiles.default]\nDATABASE_URL = {}\n".to_owned()) }
+            ),
+            Err(ExecutorError::MissingSecretSpec(_))
+        ));
+
+        // Auto-discovered user manifest that omits `[profiles.pull-request-merge].GITHUB_TOKEN` must fail.
+        let user_manifest = PathBuf::from("/example/home/.config/secretspec/github.toml");
+        let missing_merge_profile_inputs = AuthInputs {
+            user_secretspec_path: Some(user_manifest.clone()),
+            ..AuthInputs::default()
+        };
+        assert!(matches!(
+            validate_merge_auth_preflight(
+                dir.path(),
+                &AuthFlags::default(),
+                &missing_merge_profile_inputs,
+                |path| {
+                    (path == user_manifest)
+                        .then(|| "[profiles.default]\nGITHUB_TOKEN = {}\n".to_owned())
+                },
+            ),
+            Err(ExecutorError::MissingSecretSpec(_))
+        ));
+
+        // Malformed `.git-marshal.toml` must fail fast with `ExecutorError::Auth` even when
+        // `secretspec.toml` exists in the workspace.
+        std::fs::write(
+            dir.path().join("secretspec.toml"),
+            "[profiles.pull-request-merge]\nGITHUB_TOKEN = {}\n",
+        )?;
+        std::fs::write(
+            dir.path().join(".git-marshal.toml"),
+            "[auth.secretspec]\nunknown_key = \"oops\"\n",
+        )?;
+        assert!(matches!(
+            check_merge_auth_preflight(dir.path(), false, &AuthFlags::default()),
+            Err(ExecutorError::Auth(_))
         ));
         Ok(())
     }
