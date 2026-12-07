@@ -16,7 +16,6 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use serde::Deserialize;
 use thiserror::Error;
 
 /// Embedded shipped default configuration parsed as the base layer on every
@@ -47,10 +46,103 @@ pub struct AuthFlags {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuthSource {
     CliFlag,
+    EnvVar,
     ProjectConfig,
     UserConfig,
     ProjectAutoDiscovery,
     UserAutoDiscovery,
+}
+
+/// Configuration layer in strict precedence order (lowest to highest).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ConfigLayer {
+    Defaults,
+    User,
+    Project,
+    Env,
+    Cli,
+}
+
+/// Provenance of a single effective configuration value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigProvenance {
+    pub layer: ConfigLayer,
+    /// Source file path when `layer` is [`ConfigLayer::User`] or
+    /// [`ConfigLayer::Project`].
+    pub source_path: Option<PathBuf>,
+}
+
+impl ConfigProvenance {
+    #[must_use]
+    pub const fn defaults() -> Self {
+        Self {
+            layer: ConfigLayer::Defaults,
+            source_path: None,
+        }
+    }
+
+    #[must_use]
+    pub fn from_file(layer: ConfigLayer, path: &Path) -> Self {
+        Self {
+            layer,
+            source_path: Some(path.to_path_buf()),
+        }
+    }
+
+    #[must_use]
+    pub const fn env() -> Self {
+        Self {
+            layer: ConfigLayer::Env,
+            source_path: None,
+        }
+    }
+
+    #[must_use]
+    pub const fn cli() -> Self {
+        Self {
+            layer: ConfigLayer::Cli,
+            source_path: None,
+        }
+    }
+}
+
+/// A configuration value paired with the layer that supplied it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourcedValue<T> {
+    pub value: T,
+    pub provenance: ConfigProvenance,
+}
+
+/// Environment-variable overrides for `[auth.secretspec]` configuration keys.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConfigEnvOverrides {
+    pub file: Option<String>,
+    pub profile: Option<String>,
+    pub merge_profile: Option<String>,
+    pub secret: Option<String>,
+}
+
+/// Snapshot of raw configuration inputs across all non-default layers.
+///
+/// Collecting `ConfigInputs` never reads `GH_TOKEN`/`GITHUB_TOKEN`, never
+/// probes SecretSpec manifests, and never invokes `secretspec`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConfigInputs {
+    pub home_dir: Option<PathBuf>,
+    pub xdg_config_home: Option<PathBuf>,
+    pub user_config: Option<(PathBuf, String)>,
+    pub project_config: Option<(PathBuf, String)>,
+    pub env: ConfigEnvOverrides,
+}
+
+/// Effective SecretSpec configuration merged across defaults, user TOML,
+/// project TOML, environment variables, and CLI flags, with per-key provenance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EffectiveConfig {
+    pub file: SourcedValue<Option<PathBuf>>,
+    pub profile: SourcedValue<String>,
+    pub merge_profile: SourcedValue<String>,
+    pub secret: SourcedValue<String>,
 }
 
 /// Pure, inspectable authentication plan produced before touching any subprocess.
@@ -69,16 +161,6 @@ pub enum AuthPlan {
     Missing,
 }
 
-/// Effective SecretSpec configuration after merging user and project TOML over
-/// shipped defaults.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SecretSpecConfig {
-    pub file: Option<(PathBuf, AuthSource)>,
-    pub profile: String,
-    pub merge_profile: String,
-    pub secret: String,
-}
-
 /// Snapshot of environment variables and probed configuration files passed into
 /// the pure planner.
 #[derive(Clone, Default)]
@@ -90,8 +172,23 @@ pub struct AuthInputs {
     pub xdg_config_home: Option<PathBuf>,
     pub user_config: Option<(PathBuf, String)>,
     pub project_config: Option<(PathBuf, String)>,
+    pub config_env: ConfigEnvOverrides,
     pub project_secretspec: Option<(PathBuf, String)>,
     pub user_secretspec_path: Option<PathBuf>,
+}
+
+impl AuthInputs {
+    /// Extracts the configuration-only view of these inputs.
+    #[must_use]
+    pub fn config_inputs(&self) -> ConfigInputs {
+        ConfigInputs {
+            home_dir: self.home_dir.clone(),
+            xdg_config_home: self.xdg_config_home.clone(),
+            user_config: self.user_config.clone(),
+            project_config: self.project_config.clone(),
+            env: self.config_env.clone(),
+        }
+    }
 }
 
 impl fmt::Debug for AuthInputs {
@@ -114,6 +211,7 @@ impl fmt::Debug for AuthInputs {
                 "project_config",
                 &self.project_config.as_ref().map(|(path, _)| path),
             )
+            .field("config_env", &self.config_env)
             .field(
                 "project_secretspec",
                 &self.project_secretspec.as_ref().map(|(path, _)| path),
@@ -167,21 +265,12 @@ pub enum AuthError {
     SpawnFailed(String),
 }
 
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
-struct ConfigFile {
-    auth: Option<AuthSection>,
-}
+const KNOWN_TOP_SECTIONS: &[&str] = &["auth"];
+const KNOWN_AUTH_SECTIONS: &[&str] = &["secretspec"];
+const KNOWN_SECRETSPEC_KEYS: &[&str] = &["file", "merge_profile", "profile", "secret"];
 
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
-struct AuthSection {
-    secretspec: Option<SecretSpecPartialConfig>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
-struct SecretSpecPartialConfig {
+#[derive(Debug, Default)]
+struct ParsedSecretSpecLayer {
     file: Option<String>,
     profile: Option<String>,
     merge_profile: Option<String>,
@@ -262,54 +351,171 @@ pub fn abbreviate_home(path: &Path, home_dir: Option<&Path>) -> String {
     path.display().to_string()
 }
 
-/// Parses [`SHIPPED_DEFAULTS_TOML`] as the base [`SecretSpecConfig`].
+/// Parses [`SHIPPED_DEFAULTS_TOML`] as the base [`EffectiveConfig`].
 ///
 /// # Errors
 ///
 /// Returns [`AuthError::InvalidConfig`] if the embedded defaults fail to parse
 /// or omit any required default key.
-pub fn load_shipped_defaults() -> Result<SecretSpecConfig, AuthError> {
+pub fn load_shipped_defaults() -> Result<EffectiveConfig, AuthError> {
     let defaults_path = Path::new("<shipped defaults>");
-    let parsed: ConfigFile =
-        toml::from_str(SHIPPED_DEFAULTS_TOML).map_err(|err| AuthError::InvalidConfig {
-            path: defaults_path.to_path_buf(),
-            detail: err.to_string(),
-        })?;
-    let partial = parsed
-        .auth
-        .and_then(|auth| auth.secretspec)
-        .ok_or_else(|| AuthError::InvalidConfig {
-            path: defaults_path.to_path_buf(),
-            detail: "missing [auth.secretspec] table in shipped defaults".to_owned(),
-        })?;
+    let parsed = parse_toml_layer(defaults_path, SHIPPED_DEFAULTS_TOML)?;
 
-    let file = partial
-        .file
-        .filter(|value| !value.trim().is_empty())
-        .map(|value| (PathBuf::from(value), AuthSource::UserConfig));
-    let profile = partial
-        .profile
-        .filter(|value| !value.trim().is_empty())
-        .ok_or_else(|| AuthError::InvalidConfig {
-            path: defaults_path.to_path_buf(),
-            detail: "missing auth.secretspec.profile in shipped defaults".to_owned(),
-        })?;
-    let merge_profile = partial
+    let raw_file = parsed.file.ok_or_else(|| AuthError::InvalidConfig {
+        path: defaults_path.to_path_buf(),
+        detail: "missing key \"auth.secretspec.file\" in shipped defaults".to_owned(),
+    })?;
+    let file = parse_file_value(defaults_path, "auth.secretspec.file", &raw_file, None)?;
+
+    let raw_profile = parsed.profile.ok_or_else(|| AuthError::InvalidConfig {
+        path: defaults_path.to_path_buf(),
+        detail: "missing key \"auth.secretspec.profile\" in shipped defaults".to_owned(),
+    })?;
+    let profile = validate_non_empty_value(defaults_path, "auth.secretspec.profile", &raw_profile)?;
+
+    let raw_merge_profile = parsed
         .merge_profile
-        .filter(|value| !value.trim().is_empty())
         .ok_or_else(|| AuthError::InvalidConfig {
             path: defaults_path.to_path_buf(),
-            detail: "missing auth.secretspec.merge_profile in shipped defaults".to_owned(),
+            detail: "missing key \"auth.secretspec.merge_profile\" in shipped defaults".to_owned(),
         })?;
-    let secret = partial
-        .secret
-        .filter(|value| !value.trim().is_empty())
+    let merge_profile = validate_non_empty_value(
+        defaults_path,
+        "auth.secretspec.merge_profile",
+        &raw_merge_profile,
+    )?;
+
+    let raw_secret = parsed.secret.ok_or_else(|| AuthError::InvalidConfig {
+        path: defaults_path.to_path_buf(),
+        detail: "missing key \"auth.secretspec.secret\" in shipped defaults".to_owned(),
+    })?;
+    let secret = validate_non_empty_value(defaults_path, "auth.secretspec.secret", &raw_secret)?;
+
+    let provenance = ConfigProvenance::defaults();
+    Ok(EffectiveConfig {
+        file: SourcedValue {
+            value: file,
+            provenance: provenance.clone(),
+        },
+        profile: SourcedValue {
+            value: profile,
+            provenance: provenance.clone(),
+        },
+        merge_profile: SourcedValue {
+            value: merge_profile,
+            provenance: provenance.clone(),
+        },
+        secret: SourcedValue {
+            value: secret,
+            provenance,
+        },
+    })
+}
+
+/// Resolves the [`EffectiveConfig`] by merging layers in strict precedence
+/// order: shipped defaults -> user TOML -> project TOML -> environment
+/// variables -> CLI flags.
+///
+/// # Errors
+///
+/// Returns [`AuthError::InvalidConfig`] if any TOML file has syntax errors,
+/// unknown sections/keys, wrong value types, or invalid empty values.
+pub fn resolve_effective_config(
+    inputs: &ConfigInputs,
+    flags: &AuthFlags,
+) -> Result<EffectiveConfig, AuthError> {
+    let home_dir = inputs.home_dir.as_deref();
+    let base = load_shipped_defaults()?;
+
+    let after_user = match &inputs.user_config {
+        Some((path, text)) => {
+            let layer = parse_toml_layer(path, text)?;
+            apply_parsed_layer(
+                base,
+                &layer,
+                path,
+                ConfigProvenance::from_file(ConfigLayer::User, path),
+                home_dir,
+            )?
+        }
+        None => base,
+    };
+
+    let after_project = match &inputs.project_config {
+        Some((path, text)) => {
+            let layer = parse_toml_layer(path, text)?;
+            apply_parsed_layer(
+                after_user,
+                &layer,
+                path,
+                ConfigProvenance::from_file(ConfigLayer::Project, path),
+                home_dir,
+            )?
+        }
+        None => after_user,
+    };
+
+    let after_env = apply_env_layer(after_project, &inputs.env, home_dir)?;
+    apply_cli_layer(after_env, flags, home_dir)
+}
+
+fn parse_toml_layer(path: &Path, text: &str) -> Result<ParsedSecretSpecLayer, AuthError> {
+    let table: toml::Table = toml::from_str(text).map_err(|err| AuthError::InvalidConfig {
+        path: path.to_path_buf(),
+        detail: err.to_string(),
+    })?;
+
+    for key in table.keys() {
+        if !KNOWN_TOP_SECTIONS.contains(&key.as_str()) {
+            return Err(unknown_key_error(path, key, KNOWN_TOP_SECTIONS));
+        }
+    }
+
+    let Some(auth_value) = table.get("auth") else {
+        return Ok(ParsedSecretSpecLayer::default());
+    };
+    let auth_table = auth_value
+        .as_table()
         .ok_or_else(|| AuthError::InvalidConfig {
-            path: defaults_path.to_path_buf(),
-            detail: "missing auth.secretspec.secret in shipped defaults".to_owned(),
+            path: path.to_path_buf(),
+            detail: format!("expected table for \"auth\", got {}", auth_value.type_str()),
         })?;
 
-    Ok(SecretSpecConfig {
+    for key in auth_table.keys() {
+        if !KNOWN_AUTH_SECTIONS.contains(&key.as_str()) {
+            return Err(unknown_key_error(
+                path,
+                &format!("auth.{key}"),
+                &["auth.secretspec"],
+            ));
+        }
+    }
+
+    let Some(secretspec_value) = auth_table.get("secretspec") else {
+        return Ok(ParsedSecretSpecLayer::default());
+    };
+    let secretspec_table = secretspec_value
+        .as_table()
+        .ok_or_else(|| AuthError::InvalidConfig {
+            path: path.to_path_buf(),
+            detail: format!(
+                "expected table for \"auth.secretspec\", got {}",
+                secretspec_value.type_str()
+            ),
+        })?;
+
+    for key in secretspec_table.keys() {
+        if !KNOWN_SECRETSPEC_KEYS.contains(&key.as_str()) {
+            return Err(unknown_key_error(path, key, KNOWN_SECRETSPEC_KEYS));
+        }
+    }
+
+    let file = extract_optional_string(path, secretspec_table, "file")?;
+    let profile = extract_optional_string(path, secretspec_table, "profile")?;
+    let merge_profile = extract_optional_string(path, secretspec_table, "merge_profile")?;
+    let secret = extract_optional_string(path, secretspec_table, "secret")?;
+
+    Ok(ParsedSecretSpecLayer {
         file,
         profile,
         merge_profile,
@@ -317,60 +523,278 @@ pub fn load_shipped_defaults() -> Result<SecretSpecConfig, AuthError> {
     })
 }
 
-/// Merges optional user and project TOML config files over shipped defaults.
-///
-/// # Errors
-///
-/// Returns [`AuthError::InvalidConfig`] if either TOML document fails to parse.
-pub fn merge_config(
-    user_config: Option<(&Path, &str)>,
-    project_config: Option<(&Path, &str)>,
-    home_dir: Option<&Path>,
-) -> Result<SecretSpecConfig, AuthError> {
-    let mut config = load_shipped_defaults()?;
-
-    if let Some((path, text)) = user_config {
-        apply_partial_config(&mut config, path, text, AuthSource::UserConfig, home_dir)?;
-    }
-    if let Some((path, text)) = project_config {
-        apply_partial_config(&mut config, path, text, AuthSource::ProjectConfig, home_dir)?;
-    }
-
-    Ok(config)
+fn extract_optional_string(
+    path: &Path,
+    table: &toml::Table,
+    key: &str,
+) -> Result<Option<String>, AuthError> {
+    let Some(value) = table.get(key) else {
+        return Ok(None);
+    };
+    value
+        .as_str()
+        .map(|s| Some(s.to_owned()))
+        .ok_or_else(|| AuthError::InvalidConfig {
+            path: path.to_path_buf(),
+            detail: format!(
+                "expected string for \"auth.secretspec.{key}\", got {}",
+                value.type_str()
+            ),
+        })
 }
 
-fn apply_partial_config(
-    config: &mut SecretSpecConfig,
-    path: &Path,
-    text: &str,
-    source: AuthSource,
+fn apply_parsed_layer(
+    prev: EffectiveConfig,
+    layer: &ParsedSecretSpecLayer,
+    source_label: &Path,
+    provenance: ConfigProvenance,
     home_dir: Option<&Path>,
-) -> Result<(), AuthError> {
-    let parsed: ConfigFile = toml::from_str(text).map_err(|err| AuthError::InvalidConfig {
-        path: path.to_path_buf(),
-        detail: err.to_string(),
-    })?;
-    let Some(partial) = parsed.auth.and_then(|auth| auth.secretspec) else {
-        return Ok(());
+) -> Result<EffectiveConfig, AuthError> {
+    let file = match &layer.file {
+        Some(raw) => SourcedValue {
+            value: parse_file_value(source_label, "auth.secretspec.file", raw, home_dir)?,
+            provenance: provenance.clone(),
+        },
+        None => prev.file,
     };
 
-    if let Some(file) = partial.file.filter(|value| !value.trim().is_empty()) {
-        config.file = Some((expand_tilde(Path::new(&file), home_dir), source));
-    }
-    if let Some(profile) = partial.profile.filter(|value| !value.trim().is_empty()) {
-        config.profile = profile;
-    }
-    if let Some(merge_profile) = partial
-        .merge_profile
-        .filter(|value| !value.trim().is_empty())
-    {
-        config.merge_profile = merge_profile;
-    }
-    if let Some(secret) = partial.secret.filter(|value| !value.trim().is_empty()) {
-        config.secret = secret;
-    }
+    let profile = match &layer.profile {
+        Some(raw) => SourcedValue {
+            value: validate_non_empty_value(source_label, "auth.secretspec.profile", raw)?,
+            provenance: provenance.clone(),
+        },
+        None => prev.profile,
+    };
 
-    Ok(())
+    let merge_profile = match &layer.merge_profile {
+        Some(raw) => SourcedValue {
+            value: validate_non_empty_value(source_label, "auth.secretspec.merge_profile", raw)?,
+            provenance: provenance.clone(),
+        },
+        None => prev.merge_profile,
+    };
+
+    let secret = match &layer.secret {
+        Some(raw) => SourcedValue {
+            value: validate_non_empty_value(source_label, "auth.secretspec.secret", raw)?,
+            provenance,
+        },
+        None => prev.secret,
+    };
+
+    Ok(EffectiveConfig {
+        file,
+        profile,
+        merge_profile,
+        secret,
+    })
+}
+
+fn apply_env_layer(
+    prev: EffectiveConfig,
+    env: &ConfigEnvOverrides,
+    home_dir: Option<&Path>,
+) -> Result<EffectiveConfig, AuthError> {
+    let provenance = ConfigProvenance::env();
+
+    let file = match &env.file {
+        Some(raw) => SourcedValue {
+            value: parse_file_value(
+                Path::new("GIT_MARSHAL_AUTH_SECRETSPEC_FILE"),
+                "auth.secretspec.file",
+                raw,
+                home_dir,
+            )?,
+            provenance: provenance.clone(),
+        },
+        None => prev.file,
+    };
+
+    let profile = match &env.profile {
+        Some(raw) => SourcedValue {
+            value: validate_non_empty_value(
+                Path::new("GIT_MARSHAL_AUTH_SECRETSPEC_PROFILE"),
+                "auth.secretspec.profile",
+                raw,
+            )?,
+            provenance: provenance.clone(),
+        },
+        None => prev.profile,
+    };
+
+    let merge_profile = match &env.merge_profile {
+        Some(raw) => SourcedValue {
+            value: validate_non_empty_value(
+                Path::new("GIT_MARSHAL_AUTH_SECRETSPEC_MERGE_PROFILE"),
+                "auth.secretspec.merge_profile",
+                raw,
+            )?,
+            provenance: provenance.clone(),
+        },
+        None => prev.merge_profile,
+    };
+
+    let secret = match &env.secret {
+        Some(raw) => SourcedValue {
+            value: validate_non_empty_value(
+                Path::new("GIT_MARSHAL_AUTH_SECRETSPEC_SECRET"),
+                "auth.secretspec.secret",
+                raw,
+            )?,
+            provenance,
+        },
+        None => prev.secret,
+    };
+
+    Ok(EffectiveConfig {
+        file,
+        profile,
+        merge_profile,
+        secret,
+    })
+}
+
+fn apply_cli_layer(
+    prev: EffectiveConfig,
+    flags: &AuthFlags,
+    home_dir: Option<&Path>,
+) -> Result<EffectiveConfig, AuthError> {
+    let provenance = ConfigProvenance::cli();
+
+    let file = match &flags.secretspec_file {
+        Some(raw_path) => {
+            let value = if raw_path.as_os_str().is_empty() {
+                None
+            } else if raw_path.to_str().is_some_and(|s| s.trim().is_empty()) {
+                let raw = raw_path.to_string_lossy();
+                return Err(AuthError::InvalidConfig {
+                    path: PathBuf::from("--secretspec-file"),
+                    detail: format!(
+                        "\"auth.secretspec.file\" must be a non-empty path or \"\" to unset, got {}",
+                        quote_value(&raw)
+                    ),
+                });
+            } else {
+                Some(expand_tilde(raw_path, home_dir))
+            };
+            SourcedValue {
+                value,
+                provenance: provenance.clone(),
+            }
+        }
+        None => prev.file,
+    };
+
+    let profile = match &flags.secretspec_profile {
+        Some(raw) => SourcedValue {
+            value: validate_non_empty_value(
+                Path::new("--secretspec-profile"),
+                "auth.secretspec.profile",
+                raw,
+            )?,
+            provenance: provenance.clone(),
+        },
+        None => prev.profile,
+    };
+
+    let secret = match &flags.secretspec_secret {
+        Some(raw) => SourcedValue {
+            value: validate_non_empty_value(
+                Path::new("--secretspec-secret"),
+                "auth.secretspec.secret",
+                raw,
+            )?,
+            provenance,
+        },
+        None => prev.secret,
+    };
+
+    Ok(EffectiveConfig {
+        file,
+        profile,
+        merge_profile: prev.merge_profile,
+        secret,
+    })
+}
+
+fn parse_file_value(
+    source: &Path,
+    key: &str,
+    raw: &str,
+    home_dir: Option<&Path>,
+) -> Result<Option<PathBuf>, AuthError> {
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(AuthError::InvalidConfig {
+            path: source.to_path_buf(),
+            detail: format!(
+                "{} must be a non-empty path or \"\" to unset, got {}",
+                quote_value(key),
+                quote_value(raw)
+            ),
+        });
+    }
+    Ok(Some(expand_tilde(Path::new(trimmed), home_dir)))
+}
+
+fn validate_non_empty_value(source: &Path, key: &str, raw: &str) -> Result<String, AuthError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(AuthError::InvalidConfig {
+            path: source.to_path_buf(),
+            detail: format!(
+                "{} must not be empty, got {}",
+                quote_value(key),
+                quote_value(raw)
+            ),
+        });
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn quote_value(value: &str) -> String {
+    format!("{value:?}")
+}
+
+fn unknown_key_error(path: &Path, unknown: &str, known: &[&str]) -> AuthError {
+    let suggestion = closest_known_key(unknown, known)
+        .map(|candidate| format!("; did you mean {}?", quote_value(candidate)))
+        .unwrap_or_default();
+    AuthError::InvalidConfig {
+        path: path.to_path_buf(),
+        detail: format!("unknown key {}{suggestion}", quote_value(unknown)),
+    }
+}
+
+fn closest_known_key<'a>(unknown: &str, known: &[&'a str]) -> Option<&'a str> {
+    known
+        .iter()
+        .copied()
+        .min_by_key(|candidate| (levenshtein(unknown, candidate), *candidate))
+}
+
+fn levenshtein(a: &str, b: &str) -> usize {
+    let b_chars: Vec<char> = b.chars().collect();
+    let initial: Vec<usize> = (0..=b_chars.len()).collect();
+    let final_row = a
+        .chars()
+        .enumerate()
+        .fold(initial, |prev_row, (i, a_char)| {
+            let mut next_row = Vec::with_capacity(b_chars.len() + 1);
+            next_row.push(i + 1);
+            for (j, &b_char) in b_chars.iter().enumerate() {
+                let cost = usize::from(a_char != b_char);
+                let deletion = prev_row[j + 1] + 1;
+                let insertion = next_row[j] + 1;
+                let substitution = prev_row[j] + cost;
+                next_row.push(deletion.min(insertion).min(substitution));
+            }
+            next_row
+        });
+    final_row.last().copied().unwrap_or(0)
 }
 
 /// Returns `true` when `toml_text` is a valid SecretSpec file whose
@@ -410,38 +834,26 @@ pub fn plan_auth(
         }
     }
 
-    let home_dir = inputs.home_dir.as_deref();
-    let config = merge_config(
-        inputs
-            .user_config
-            .as_ref()
-            .map(|(path, text)| (path.as_path(), text.as_str())),
-        inputs
-            .project_config
-            .as_ref()
-            .map(|(path, text)| (path.as_path(), text.as_str())),
-        home_dir,
-    )?;
+    let config = resolve_effective_config(&inputs.config_inputs(), flags)?;
 
-    let profile = if let Some(flag_profile) = non_empty_str(flags.secretspec_profile.as_deref()) {
-        flag_profile.to_owned()
+    let profile = if config.profile.provenance.layer == ConfigLayer::Cli {
+        config.profile.value
     } else if scope == AuthScope::Merge {
         non_empty_str(inputs.secretspec_profile_env.as_deref())
-            .map_or_else(|| config.merge_profile.clone(), str::to_owned)
+            .map_or(config.merge_profile.value, str::to_owned)
     } else {
-        config.profile.clone()
+        config.profile.value
     };
 
-    let secret = non_empty_str(flags.secretspec_secret.as_deref())
-        .map_or_else(|| config.secret.clone(), str::to_owned);
+    let secret = config.secret.value;
 
-    let resolved_file = if let Some(flag_file) = flags
-        .secretspec_file
-        .as_deref()
-        .filter(|path| !path.as_os_str().is_empty())
-    {
-        Some((expand_tilde(flag_file, home_dir), AuthSource::CliFlag))
-    } else if let Some((config_file, source)) = config.file {
+    let resolved_file = if let Some(config_file) = config.file.value {
+        let source = match config.file.provenance.layer {
+            ConfigLayer::Cli => AuthSource::CliFlag,
+            ConfigLayer::Env => AuthSource::EnvVar,
+            ConfigLayer::Project => AuthSource::ProjectConfig,
+            ConfigLayer::User | ConfigLayer::Defaults => AuthSource::UserConfig,
+        };
         Some((config_file, source))
     } else if let Some((project_file, project_toml)) = &inputs.project_secretspec
         && secretspec_declares_secret(project_toml, &profile, &secret)
@@ -626,13 +1038,10 @@ pub fn resolve_token_with_runner<W: Write>(
     }
 }
 
-/// Thin filesystem and environment edge that gathers [`AuthInputs`] for
-/// `project_dir`.
+/// Thin filesystem and environment edge that gathers [`ConfigInputs`] for
+/// `project_dir` without reading credentials or probing SecretSpec manifests.
 #[must_use]
-pub fn collect_auth_inputs(project_dir: &Path) -> AuthInputs {
-    let gh_token = std::env::var("GH_TOKEN").ok();
-    let github_token = std::env::var("GITHUB_TOKEN").ok();
-    let secretspec_profile_env = std::env::var("SECRETSPEC_PROFILE").ok();
+pub fn collect_config_inputs(project_dir: &Path) -> ConfigInputs {
     let home_dir = std::env::var_os("HOME").map(PathBuf::from);
     let xdg_config_home = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
 
@@ -648,22 +1057,51 @@ pub fn collect_auth_inputs(project_dir: &Path) -> AuthInputs {
         .ok()
         .map(|contents| (project_cfg_path, contents));
 
+    let env = ConfigEnvOverrides {
+        file: std::env::var("GIT_MARSHAL_AUTH_SECRETSPEC_FILE").ok(),
+        profile: std::env::var("GIT_MARSHAL_AUTH_SECRETSPEC_PROFILE").ok(),
+        merge_profile: std::env::var("GIT_MARSHAL_AUTH_SECRETSPEC_MERGE_PROFILE").ok(),
+        secret: std::env::var("GIT_MARSHAL_AUTH_SECRETSPEC_SECRET").ok(),
+    };
+
+    ConfigInputs {
+        home_dir,
+        xdg_config_home,
+        user_config,
+        project_config,
+        env,
+    }
+}
+
+/// Thin filesystem and environment edge that gathers [`AuthInputs`] for
+/// `project_dir`.
+#[must_use]
+pub fn collect_auth_inputs(project_dir: &Path) -> AuthInputs {
+    let gh_token = std::env::var("GH_TOKEN").ok();
+    let github_token = std::env::var("GITHUB_TOKEN").ok();
+    let secretspec_profile_env = std::env::var("SECRETSPEC_PROFILE").ok();
+    let config = collect_config_inputs(project_dir);
+
     let proj_secretspec_path = project_secretspec_path(project_dir);
     let project_secretspec = std::fs::read_to_string(&proj_secretspec_path)
         .ok()
         .map(|contents| (proj_secretspec_path, contents));
 
-    let user_secretspec = user_secretspec_path(xdg_config_home.as_deref(), home_dir.as_deref())
-        .filter(|path| path.is_file());
+    let user_secretspec = user_secretspec_path(
+        config.xdg_config_home.as_deref(),
+        config.home_dir.as_deref(),
+    )
+    .filter(|path| path.is_file());
 
     AuthInputs {
         gh_token,
         github_token,
         secretspec_profile_env,
-        home_dir,
-        xdg_config_home,
-        user_config,
-        project_config,
+        home_dir: config.home_dir,
+        xdg_config_home: config.xdg_config_home,
+        user_config: config.user_config,
+        project_config: config.project_config,
+        config_env: config.env,
         project_secretspec,
         user_secretspec_path: user_secretspec,
     }
@@ -873,38 +1311,206 @@ secret = "USER_TOKEN"
 
     #[test]
     fn partial_project_config_overrides_user_config_over_defaults() -> Result<(), AuthError> {
-        let home = Path::new("/home/dev");
-        let user_toml = r#"
+        let user_path = PathBuf::from("/example/home/.config/git-marshal/config.toml");
+        let project_path = PathBuf::from("/work/repo/.git-marshal.toml");
+        let inputs = ConfigInputs {
+            home_dir: Some(PathBuf::from("/example/home")),
+            user_config: Some((
+                user_path.clone(),
+                r#"
 [auth.secretspec]
 file = "~/.config/secretspec/github.toml"
 profile = "read-only"
-"#;
-        let project_toml = r#"
+"#
+                .to_owned(),
+            )),
+            project_config: Some((
+                project_path.clone(),
+                r#"
 [auth.secretspec]
 merge_profile = "release-merge"
 secret = "GH_PAT"
-"#;
-
-        let merged = merge_config(
-            Some((
-                Path::new("/home/dev/.config/git-marshal/config.toml"),
-                user_toml,
+"#
+                .to_owned(),
             )),
-            Some((Path::new("/work/repo/.git-marshal.toml"), project_toml)),
-            Some(home),
-        )?;
+            ..ConfigInputs::default()
+        };
+
+        let merged = resolve_effective_config(&inputs, &AuthFlags::default())?;
 
         assert_eq!(
             merged.file,
-            Some((
-                PathBuf::from("/home/dev/.config/secretspec/github.toml"),
-                AuthSource::UserConfig
-            ))
+            SourcedValue {
+                value: Some(PathBuf::from(
+                    "/example/home/.config/secretspec/github.toml"
+                )),
+                provenance: ConfigProvenance::from_file(ConfigLayer::User, &user_path),
+            }
         );
-        assert_eq!(merged.profile, "read-only");
-        assert_eq!(merged.merge_profile, "release-merge");
-        assert_eq!(merged.secret, "GH_PAT");
+        assert_eq!(
+            merged.profile,
+            SourcedValue {
+                value: "read-only".to_owned(),
+                provenance: ConfigProvenance::from_file(ConfigLayer::User, &user_path),
+            }
+        );
+        assert_eq!(
+            merged.merge_profile,
+            SourcedValue {
+                value: "release-merge".to_owned(),
+                provenance: ConfigProvenance::from_file(ConfigLayer::Project, &project_path),
+            }
+        );
+        assert_eq!(
+            merged.secret,
+            SourcedValue {
+                value: "GH_PAT".to_owned(),
+                provenance: ConfigProvenance::from_file(ConfigLayer::Project, &project_path),
+            }
+        );
         Ok(())
+    }
+
+    #[test]
+    fn layered_precedence_and_unset_file_semantics() -> Result<(), AuthError> {
+        let user_path = PathBuf::from("/example/home/.config/git-marshal/config.toml");
+        let project_path = PathBuf::from("/work/repo/.git-marshal.toml");
+
+        // Project `file = ""` unsets user's `file` back to auto-discovery.
+        let unset_in_project = ConfigInputs {
+            home_dir: Some(PathBuf::from("/example/home")),
+            user_config: Some((
+                user_path.clone(),
+                "[auth.secretspec]\nfile = \"~/.config/secretspec/user.toml\"\n".to_owned(),
+            )),
+            project_config: Some((
+                project_path.clone(),
+                "[auth.secretspec]\nfile = \"\"\n".to_owned(),
+            )),
+            ..ConfigInputs::default()
+        };
+        let resolved = resolve_effective_config(&unset_in_project, &AuthFlags::default())?;
+        assert_eq!(resolved.file.value, None);
+        assert_eq!(
+            resolved.file.provenance,
+            ConfigProvenance::from_file(ConfigLayer::Project, &project_path)
+        );
+
+        // Env overrides project, and CLI overrides env.
+        let with_env = ConfigInputs {
+            env: ConfigEnvOverrides {
+                file: Some("~/env.toml".to_owned()),
+                profile: Some("env-prof".to_owned()),
+                merge_profile: Some("env-merge".to_owned()),
+                secret: Some("ENV_TOKEN".to_owned()),
+            },
+            ..unset_in_project
+        };
+        let resolved_env = resolve_effective_config(&with_env, &AuthFlags::default())?;
+        assert_eq!(
+            resolved_env.file,
+            SourcedValue {
+                value: Some(PathBuf::from("/example/home/env.toml")),
+                provenance: ConfigProvenance::env(),
+            }
+        );
+        assert_eq!(resolved_env.profile.value, "env-prof");
+        assert_eq!(resolved_env.profile.provenance, ConfigProvenance::env());
+        assert_eq!(resolved_env.merge_profile.value, "env-merge");
+        assert_eq!(resolved_env.secret.value, "ENV_TOKEN");
+
+        let cli_flags = AuthFlags {
+            secretspec_file: Some(PathBuf::new()),
+            secretspec_profile: Some("cli-prof".to_owned()),
+            secretspec_secret: Some("CLI_TOKEN".to_owned()),
+        };
+        let resolved_cli = resolve_effective_config(&with_env, &cli_flags)?;
+        assert_eq!(resolved_cli.file.value, None);
+        assert_eq!(resolved_cli.file.provenance, ConfigProvenance::cli());
+        assert_eq!(resolved_cli.profile.value, "cli-prof");
+        assert_eq!(resolved_cli.profile.provenance, ConfigProvenance::cli());
+        assert_eq!(resolved_cli.merge_profile.value, "env-merge");
+        assert_eq!(
+            resolved_cli.merge_profile.provenance,
+            ConfigProvenance::env()
+        );
+        assert_eq!(resolved_cli.secret.value, "CLI_TOKEN");
+        assert_eq!(resolved_cli.secret.provenance, ConfigProvenance::cli());
+        Ok(())
+    }
+
+    #[test]
+    fn empty_toml_files_are_valid_and_yield_defaults() -> Result<(), AuthError> {
+        let inputs = ConfigInputs {
+            user_config: Some((
+                PathBuf::from("/example/home/.config/git-marshal/config.toml"),
+                "# comment only\n".to_owned(),
+            )),
+            project_config: Some((PathBuf::from("/work/repo/.git-marshal.toml"), String::new())),
+            ..ConfigInputs::default()
+        };
+        let resolved = resolve_effective_config(&inputs, &AuthFlags::default())?;
+        assert_eq!(resolved, load_shipped_defaults()?);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_unknown_sections_and_keys_with_closest_suggestion() {
+        let path = PathBuf::from("/work/repo/.git-marshal.toml");
+
+        let bad_section = ConfigInputs {
+            project_config: Some((path.clone(), "[atuh]\n".to_owned())),
+            ..ConfigInputs::default()
+        };
+        let err_section = resolve_effective_config(&bad_section, &AuthFlags::default())
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(err_section.contains("/work/repo/.git-marshal.toml"));
+        assert!(err_section.contains("\"atuh\""));
+        assert!(err_section.contains("did you mean \"auth\"?"));
+
+        let bad_key = ConfigInputs {
+            project_config: Some((
+                path,
+                "[auth.secretspec]\nprofiel = \"default\"\n".to_owned(),
+            )),
+            ..ConfigInputs::default()
+        };
+        let err_key = resolve_effective_config(&bad_key, &AuthFlags::default())
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(err_key.contains("/work/repo/.git-marshal.toml"));
+        assert!(err_key.contains("\"profiel\""));
+        assert!(err_key.contains("did you mean \"profile\"?"));
+    }
+
+    #[test]
+    fn rejects_empty_profile_merge_profile_secret_and_whitespace_file_with_quoted_values() {
+        let path = PathBuf::from("/work/repo/.git-marshal.toml");
+        for (key, value) in [
+            ("profile", ""),
+            ("merge_profile", "   "),
+            ("secret", ""),
+            ("file", "  \t "),
+        ] {
+            let inputs = ConfigInputs {
+                project_config: Some((
+                    path.clone(),
+                    format!("[auth.secretspec]\n{key} = {value:?}\n"),
+                )),
+                ..ConfigInputs::default()
+            };
+            let err = resolve_effective_config(&inputs, &AuthFlags::default())
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_default();
+            assert!(
+                err.contains(&format!("{value:?}")),
+                "expected quoted invalid value for {key}, got: {err}"
+            );
+        }
     }
 
     #[test]
@@ -1143,10 +1749,11 @@ secret = "GH_PAT"
         );
 
         let defaults = load_shipped_defaults()?;
-        assert_eq!(defaults.file, None);
-        assert_eq!(defaults.profile, "default");
-        assert_eq!(defaults.merge_profile, "pull-request-merge");
-        assert_eq!(defaults.secret, "GITHUB_TOKEN");
+        assert_eq!(defaults.file.value, None);
+        assert_eq!(defaults.file.provenance, ConfigProvenance::defaults());
+        assert_eq!(defaults.profile.value, "default");
+        assert_eq!(defaults.merge_profile.value, "pull-request-merge");
+        assert_eq!(defaults.secret.value, "GITHUB_TOKEN");
         Ok(())
     }
 
