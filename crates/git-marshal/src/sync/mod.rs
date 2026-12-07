@@ -176,11 +176,11 @@ pub fn render_commits(
         AttributionPolicy::None => None,
         AttributionPolicy::Custom(text) => Some(text.clone()),
         AttributionPolicy::InheritFromCommits => {
-            let all_trailers: Vec<_> = commits
-                .iter()
+            let ordered_trailers: Vec<_> = std::iter::once(lead)
+                .chain(commits.iter().filter(|commit| commit.sha != lead.sha))
                 .flat_map(|commit| commit.trailers.iter().cloned())
                 .collect();
-            let inherited = attribution::extract_from_trailers(&all_trailers);
+            let inherited = attribution::extract_from_trailers(&ordered_trailers);
             attribution::format_pr_footer(&inherited)
         }
     };
@@ -651,52 +651,57 @@ mod tests {
     }
 
     #[test]
-    fn render_and_sync_inherit_highest_model_per_harness_from_commit_trailers()
+    fn render_and_sync_inherit_attributions_in_lead_first_order()
     -> Result<(), Box<dyn std::error::Error>> {
         let repo = RepoId::parse("nhooey/git-marshal")?;
         let policy = SingleCommitPolicy::default();
         let opts = RenderOptions::default();
 
-        // Single commit with Assisted-by trailer.
+        // Single commit with multiple Assisted-by trailers preserves share order.
         let single = vec![commit_with_trailers(
             "abcdef1234567",
             "Add attribution",
             "Inherit attribution from commits.",
-            vec![("Assisted-by", "antigravity:gemini-4-carbon")],
+            vec![
+                ("Assisted-by", "claude-code:claude-opus-4-6"),
+                ("Assisted-by", "claude-code:claude-sonnet-4-6"),
+            ],
         )];
         let (rendered_single, _) = render_commits(&single, &repo, "master", &opts, &policy)?;
         assert!(
-            rendered_single
-                .body
-                .ends_with("\nAssisted by antigravity:gemini-4-carbon")
+            rendered_single.body.ends_with(
+                "\nAssisted by claude-code:claude-opus-4-6, claude-code:claude-sonnet-4-6"
+            )
         );
         assert!(!rendered_single.body.contains("Assisted-by:"));
 
-        // Multi-commit range with lower and higher tiers: only highest appears in footer.
+        // Multi-commit range whose commits credit different models merges in
+        // first-seen order from the lead commit (deduplicated).
         let multi = vec![
             commit_with_trailers(
                 "1111111111111",
                 "Refactor core",
                 "Extract helper before adding feature.",
                 vec![
-                    ("Multi-commit", "refactor-split"),
-                    ("Assisted-by", "antigravity:gemini-4-hydrogen"),
+                    ("Assisted-by", "claude-code:claude-haiku-4-5"),
+                    ("Assisted-by", "claude-code:claude-opus-4-6"),
                 ],
             ),
             commit_with_trailers(
                 "2222222222222",
                 "Implement feature",
                 "Build on extracted helper.",
-                vec![("Assisted-by", "antigravity:gemini-4-carbon")],
+                vec![
+                    ("Multi-commit", "refactor-split"),
+                    ("Assisted-by", "claude-code:claude-opus-4-6"),
+                    ("Assisted-by", "claude-code:claude-sonnet-4-6"),
+                ],
             ),
         ];
         let (rendered_multi, _) = render_commits(&multi, &repo, "master", &opts, &policy)?;
-        assert!(
-            rendered_multi
-                .body
-                .ends_with("\nAssisted by antigravity:gemini-4-carbon")
-        );
-        assert!(!rendered_multi.body.contains("gemini-4-hydrogen"));
+        assert!(rendered_multi.body.ends_with(
+            "\nAssisted by claude-code:claude-opus-4-6, claude-code:claude-sonnet-4-6, claude-code:claude-haiku-4-5"
+        ));
 
         // Explicit --no-footer omits the inherited line; --footer overrides it.
         let no_footer_opts = RenderOptions {

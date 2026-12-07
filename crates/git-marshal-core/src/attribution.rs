@@ -1,8 +1,10 @@
 //! Pure AI attribution parsing, model capability ranking, transcript extraction,
 //! commit-message trailer merging, and pull request footer formatting.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+
+use serde::Deserialize;
 
 use crate::commit::{ParsedCommit, Trailer, parse_trailer_line};
 
@@ -184,6 +186,84 @@ pub fn select_highest(items: &[Attribution]) -> Vec<Attribution> {
     by_harness.into_values().collect()
 }
 
+/// Normalizes and deduplicates `items`, preserving first-seen order without
+/// collapsing multiple models for the same harness.
+#[must_use]
+pub fn dedup_preserving_order(items: &[Attribution]) -> Vec<Attribution> {
+    items
+        .iter()
+        .filter_map(|item| Attribution::new(&item.harness, &item.model))
+        .scan(BTreeSet::new(), |seen, item| {
+            Some(seen.insert(item.clone()).then_some(item))
+        })
+        .flatten()
+        .collect()
+}
+
+/// Returns `true` when `session_id` is safe to embed as a single filename stem
+/// (non-empty and containing no `/`, `\`, or `..`).
+#[must_use]
+pub fn is_valid_session_id(session_id: &str) -> bool {
+    !session_id.is_empty()
+        && !session_id.contains('/')
+        && !session_id.contains('\\')
+        && !session_id.contains("..")
+}
+
+#[derive(Debug, Deserialize)]
+struct ModelCountFile {
+    #[serde(default)]
+    harness: Option<String>,
+    #[serde(default)]
+    models: BTreeMap<String, u64>,
+}
+
+/// Parses a per-session model output-token count JSON payload and returns
+/// contributing [`Attribution`] entries ordered by descending `output_tokens`,
+/// breaking ties alphabetically by model ID.
+///
+/// Entries with `0` tokens, empty model names, or `"<synthetic>"` are ignored.
+/// Missing or empty `harness` defaults to `"claude-code"`.
+/// Returns an empty vector when `json` is malformed or contains no positive
+/// model counts.
+#[must_use]
+pub fn parse_model_counts_json(json: &str) -> Vec<Attribution> {
+    let Ok(parsed) = serde_json::from_str::<ModelCountFile>(json) else {
+        return Vec::new();
+    };
+
+    let harness = parsed
+        .harness
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("claude-code");
+
+    let aggregated: BTreeMap<String, u64> = parsed
+        .models
+        .into_iter()
+        .filter_map(|(raw_model, tokens)| {
+            let model = raw_model.trim();
+            if tokens == 0 || model.is_empty() || model == "<synthetic>" {
+                return None;
+            }
+            Some((model.to_owned(), tokens))
+        })
+        .fold(BTreeMap::new(), |mut acc, (model, tokens)| {
+            let entry = acc.entry(model).or_insert(0);
+            *entry = entry.saturating_add(tokens);
+            acc
+        });
+
+    let mut ranked: Vec<(String, u64)> = aggregated.into_iter().collect();
+    ranked.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
+
+    ranked
+        .into_iter()
+        .filter_map(|(model, _)| Attribution::new(harness, &model))
+        .collect()
+}
+
 /// Extracts non-empty `"model"` strings from an Antigravity transcript JSONL
 /// payload, ignoring malformed or truncated lines.
 #[must_use]
@@ -225,8 +305,8 @@ pub fn extract_claude_code_models(jsonl: &str) -> Vec<String> {
         .collect()
 }
 
-/// Extracts all `Assisted-by:` entries from `trailers` and reduces them to the
-/// highest-ranked model per harness.
+/// Extracts all `Assisted-by:` entries from `trailers` in first-seen order
+/// (deduplicated), preserving multiple models per harness.
 #[must_use]
 pub fn extract_from_trailers(trailers: &[Trailer]) -> Vec<Attribution> {
     let parsed: Vec<Attribution> = trailers
@@ -234,11 +314,11 @@ pub fn extract_from_trailers(trailers: &[Trailer]) -> Vec<Attribution> {
         .filter(|trailer| trailer.key.eq_ignore_ascii_case(ASSISTED_BY_KEY))
         .filter_map(|trailer| Attribution::parse(&trailer.value))
         .collect();
-    select_highest(&parsed)
+    dedup_preserving_order(&parsed)
 }
 
-/// Extracts all `Assisted-by:` entries across `commits` and reduces them to the
-/// highest-ranked model per harness.
+/// Extracts all `Assisted-by:` entries across `commits` in first-seen order
+/// (deduplicated), preserving multiple models per harness.
 #[must_use]
 pub fn extract_from_commits(commits: &[ParsedCommit]) -> Vec<Attribution> {
     let all_trailers: Vec<Trailer> = commits
@@ -248,30 +328,49 @@ pub fn extract_from_commits(commits: &[ParsedCommit]) -> Vec<Attribution> {
     extract_from_trailers(&all_trailers)
 }
 
-/// Formats the pull request attribution footer line from `attributions`.
+/// Formats the pull request attribution footer line from `attributions`,
+/// preserving their deduplicated input order.
 ///
 /// Returns `None` when `attributions` is empty so no attribution line is
 /// emitted.
 #[must_use]
 pub fn format_pr_footer(attributions: &[Attribution]) -> Option<String> {
-    let highest = select_highest(attributions);
-    if highest.is_empty() {
+    let ordered = dedup_preserving_order(attributions);
+    if ordered.is_empty() {
         return None;
     }
-    let pairs: Vec<String> = highest.iter().map(Attribution::format_pair).collect();
+    let pairs: Vec<String> = ordered.iter().map(Attribution::format_pair).collect();
     Some(format!("Assisted by {}", pairs.join(", ")))
 }
 
 /// Merges `detected` attributions into `message`, preserving trailing `#`
-/// comments (and any git scissors diff), preserving other trailers, and never
-/// downgrading an existing higher-tier `Assisted-by:` trailer for the same
-/// harness.
+/// comments (and any git scissors diff) and all non-`Assisted-by:` trailers.
+///
+/// Harnesses with multiple detected models replace any existing `Assisted-by:`
+/// trailers for that harness in the given share order; harnesses with a single
+/// detected model keep the highest-ranked existing or detected model.
 ///
 /// Returns `message` unchanged when `detected` is empty or when the message has
 /// no non-comment content.
 #[must_use]
 pub fn apply_to_commit_message(message: &str, detected: &[Attribution]) -> String {
-    let normalized_detected = select_highest(detected);
+    apply_to_commit_message_with_replace(message, detected, &BTreeSet::new())
+}
+
+/// Merges `detected` attributions into `message`, replacing existing
+/// `Assisted-by:` trailers for every harness in `replace_harnesses` (as well as
+/// any harness with multiple detected models) while preserving other harnesses,
+/// non-`Assisted-by:` trailers, and trailing `#` comments.
+///
+/// Returns `message` unchanged when `detected` is empty or when the message has
+/// no non-comment content.
+#[must_use]
+pub fn apply_to_commit_message_with_replace(
+    message: &str,
+    detected: &[Attribution],
+    replace_harnesses: &BTreeSet<String>,
+) -> String {
+    let normalized_detected = dedup_preserving_order(detected);
     if normalized_detected.is_empty() {
         return message.to_owned();
     }
@@ -288,42 +387,110 @@ pub fn apply_to_commit_message(message: &str, detected: &[Attribution]) -> Strin
     let (body_lines, existing_trailers) = split_active_trailers(active_trimmed);
     let body_trimmed = trim_trailing_blank_lines(body_lines);
 
-    let mut other_trailers: Vec<String> = Vec::new();
-    let mut existing_attributions: Vec<Attribution> = Vec::new();
+    let (other_trailers, existing_attributions) = partition_existing_trailers(&existing_trailers);
 
-    for trailer in existing_trailers {
-        if trailer.key.eq_ignore_ascii_case(ASSISTED_BY_KEY) {
-            if let Some(parsed) = Attribution::parse(&trailer.value) {
-                existing_attributions.push(parsed);
-            }
-        } else {
-            other_trailers.push(format!("{}: {}", trailer.key, trailer.value));
-        }
-    }
+    let detected_counts: BTreeMap<&str, usize> =
+        normalized_detected
+            .iter()
+            .fold(BTreeMap::new(), |mut acc, attr| {
+                *acc.entry(attr.harness.as_str()).or_insert(0) += 1;
+                acc
+            });
 
-    let merged: Vec<Attribution> = existing_attributions
-        .into_iter()
-        .chain(normalized_detected)
+    let normalized_replace: BTreeSet<String> = replace_harnesses
+        .iter()
+        .map(|harness| harness.trim().to_ascii_lowercase())
+        .filter(|harness| !harness.is_empty())
+        .chain(
+            detected_counts
+                .iter()
+                .filter(|(_, count)| **count > 1)
+                .map(|(harness, _)| (*harness).to_owned()),
+        )
         .collect();
-    let final_attributions = select_highest(&merged);
 
-    let mut trailer_lines = other_trailers;
-    trailer_lines.extend(final_attributions.iter().map(Attribution::format_trailer));
+    let detected_harnesses: BTreeSet<&str> = normalized_detected
+        .iter()
+        .map(|attr| attr.harness.as_str())
+        .collect();
 
-    let mut output_sections: Vec<String> = Vec::new();
-    if !body_trimmed.is_empty() {
-        output_sections.push(body_trimmed.join("\n"));
-    }
-    if !trailer_lines.is_empty() {
-        output_sections.push(trailer_lines.join("\n"));
-    }
-    if !comment_lines.is_empty() {
-        output_sections.push(comment_lines.join("\n"));
-    }
+    let preserved_other_harnesses: Vec<Attribution> = dedup_preserving_order(
+        &existing_attributions
+            .iter()
+            .filter(|attr| !detected_harnesses.contains(attr.harness.as_str()))
+            .cloned()
+            .collect::<Vec<_>>(),
+    );
+
+    let detected_harness_order: Vec<&str> = normalized_detected
+        .iter()
+        .map(|attr| attr.harness.as_str())
+        .scan(BTreeSet::new(), |seen, harness| {
+            Some(seen.insert(harness).then_some(harness))
+        })
+        .flatten()
+        .collect();
+
+    let resolved_active: Vec<Attribution> = detected_harness_order
+        .into_iter()
+        .flat_map(|harness| {
+            let detected_for_harness: Vec<Attribution> = normalized_detected
+                .iter()
+                .filter(|attr| attr.harness == harness)
+                .cloned()
+                .collect();
+            if normalized_replace.contains(harness) {
+                detected_for_harness
+            } else {
+                let merged: Vec<Attribution> = existing_attributions
+                    .iter()
+                    .filter(|attr| attr.harness == harness)
+                    .cloned()
+                    .chain(detected_for_harness)
+                    .collect();
+                select_highest(&merged)
+            }
+        })
+        .collect();
+
+    let final_attributions: Vec<Attribution> = preserved_other_harnesses
+        .into_iter()
+        .chain(resolved_active)
+        .collect();
+
+    let trailer_lines: Vec<String> = other_trailers
+        .into_iter()
+        .chain(final_attributions.iter().map(Attribution::format_trailer))
+        .collect();
+
+    let output_sections: Vec<String> = [
+        (!body_trimmed.is_empty()).then(|| body_trimmed.join("\n")),
+        (!trailer_lines.is_empty()).then(|| trailer_lines.join("\n")),
+        (!comment_lines.is_empty()).then(|| comment_lines.join("\n")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
 
     let mut result = output_sections.join("\n\n");
     result.push('\n');
     result
+}
+
+fn partition_existing_trailers(trailers: &[Trailer]) -> (Vec<String>, Vec<Attribution>) {
+    let other = trailers
+        .iter()
+        .filter(|trailer| !trailer.key.eq_ignore_ascii_case(ASSISTED_BY_KEY))
+        .map(|trailer| format!("{}: {}", trailer.key, trailer.value))
+        .collect();
+
+    let existing_attrs = trailers
+        .iter()
+        .filter(|trailer| trailer.key.eq_ignore_ascii_case(ASSISTED_BY_KEY))
+        .filter_map(|trailer| Attribution::parse(&trailer.value))
+        .collect();
+
+    (other, existing_attrs)
 }
 
 fn split_trailing_comments<'a>(lines: &'a [&'a str]) -> (&'a [&'a str], &'a [&'a str]) {
@@ -451,7 +618,7 @@ mod tests {
     }
 
     #[test]
-    fn formats_pr_footer_for_empty_single_and_multi_harness() {
+    fn formats_pr_footer_for_empty_single_and_multi_model_preserving_order() {
         assert_eq!(format_pr_footer(&[]), None);
 
         let single = vec![Attribution {
@@ -469,13 +636,136 @@ mod tests {
                 model: "claude-opus-4-6".to_owned(),
             },
             Attribution {
+                harness: "claude-code".to_owned(),
+                model: "claude-sonnet-4-6".to_owned(),
+            },
+            Attribution {
                 harness: "antigravity".to_owned(),
                 model: "gemini-4-carbon".to_owned(),
+            },
+            Attribution {
+                harness: "claude-code".to_owned(),
+                model: "claude-opus-4-6".to_owned(),
             },
         ];
         assert_eq!(
             format_pr_footer(&multi).as_deref(),
-            Some("Assisted by antigravity:gemini-4-carbon, claude-code:claude-opus-4-6")
+            Some(
+                "Assisted by claude-code:claude-opus-4-6, claude-code:claude-sonnet-4-6, antigravity:gemini-4-carbon"
+            )
+        );
+    }
+
+    #[test]
+    fn parses_model_counts_json_in_descending_share_order_with_tie_break() {
+        let json = r#"{
+            "version": 1,
+            "harness": "Claude-Code",
+            "session_id": "sess-1",
+            "models": {
+                "claude-sonnet-4-6": 3200,
+                "claude-opus-4-6": 12450,
+                "claude-haiku-4-5": 3200,
+                "zero-model": 0,
+                "<synthetic>": 99999,
+                "   ": 500
+            },
+            "transcripts": {
+                "/tmp/transcript.jsonl": 48210
+            }
+        }"#;
+
+        assert_eq!(
+            parse_model_counts_json(json),
+            vec![
+                Attribution {
+                    harness: "claude-code".to_owned(),
+                    model: "claude-opus-4-6".to_owned(),
+                },
+                Attribution {
+                    harness: "claude-code".to_owned(),
+                    model: "claude-haiku-4-5".to_owned(),
+                },
+                Attribution {
+                    harness: "claude-code".to_owned(),
+                    model: "claude-sonnet-4-6".to_owned(),
+                },
+            ]
+        );
+
+        let default_harness = r#"{"models":{"claude-sonnet-4-6":100}}"#;
+        assert_eq!(
+            parse_model_counts_json(default_harness),
+            vec![Attribution {
+                harness: "claude-code".to_owned(),
+                model: "claude-sonnet-4-6".to_owned(),
+            }]
+        );
+
+        assert!(parse_model_counts_json(r#"{"models":{"<synthetic>":10,"m":0}}"#).is_empty());
+        assert!(parse_model_counts_json("not json").is_empty());
+
+        assert!(is_valid_session_id("sess-42_abc.1"));
+        assert!(!is_valid_session_id(""));
+        assert!(!is_valid_session_id("../escape"));
+        assert!(!is_valid_session_id("a/b"));
+        assert!(!is_valid_session_id("a\\b"));
+        assert!(!is_valid_session_id("a..b"));
+    }
+
+    #[test]
+    fn replaces_active_harness_trailers_in_share_order_preserving_other_trailers_and_comments() {
+        let existing = "\
+Add count reader
+
+Explain why.
+
+Reported-by: Bob <bob@example.com>
+Signed-off-by: Alice <alice@example.com>
+Assisted-by: claude-code:claude-haiku-4-5
+Assisted-by: antigravity:gemini-4-carbon
+
+# Please enter the commit message for your changes.
+";
+        let counted = vec![
+            Attribution {
+                harness: "claude-code".to_owned(),
+                model: "claude-sonnet-4-6".to_owned(),
+            },
+            Attribution {
+                harness: "claude-code".to_owned(),
+                model: "claude-opus-4-6".to_owned(),
+            },
+        ];
+        let replace = BTreeSet::from(["claude-code".to_owned()]);
+
+        assert_eq!(
+            apply_to_commit_message_with_replace(existing, &counted, &replace),
+            "\
+Add count reader
+
+Explain why.
+
+Reported-by: Bob <bob@example.com>
+Signed-off-by: Alice <alice@example.com>
+Assisted-by: antigravity:gemini-4-carbon
+Assisted-by: claude-code:claude-sonnet-4-6
+Assisted-by: claude-code:claude-opus-4-6
+
+# Please enter the commit message for your changes.
+"
+        );
+
+        // Single-model authoritative count also replaces a stale higher-tier trailer.
+        let single_sonnet = vec![Attribution {
+            harness: "claude-code".to_owned(),
+            model: "claude-sonnet-4-6".to_owned(),
+        }];
+        let stale_opus =
+            "Add count reader\n\nExplain why.\n\nAssisted-by: claude-code:claude-opus-4-6\n";
+        assert_eq!(
+            apply_to_commit_message_with_replace(stale_opus, &single_sonnet, &replace),
+            "Add count reader\n\nExplain why.\n\nAssisted-by: claude-code:claude-sonnet-4-6\n"
         );
     }
 
