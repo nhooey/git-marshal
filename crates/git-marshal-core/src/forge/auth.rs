@@ -878,6 +878,86 @@ pub fn plan_auth(
     }
 }
 
+/// Formats an [`EffectiveConfig`] as dotted TOML assignments with per-key
+/// provenance comments, abbreviating `home_dir` to `~` when possible.
+#[must_use]
+pub fn format_effective_config(config: &EffectiveConfig, home_dir: Option<&Path>) -> String {
+    let file_value = match &config.file.value {
+        Some(path) => quote_value(&abbreviate_home(path, home_dir)),
+        None => "\"\"".to_owned(),
+    };
+    let rows = [
+        (
+            "auth.secretspec.file",
+            file_value,
+            format_provenance(
+                &config.file.provenance,
+                home_dir,
+                "GIT_MARSHAL_AUTH_SECRETSPEC_FILE",
+                Some("--secretspec-file"),
+            ),
+        ),
+        (
+            "auth.secretspec.profile",
+            quote_value(&config.profile.value),
+            format_provenance(
+                &config.profile.provenance,
+                home_dir,
+                "GIT_MARSHAL_AUTH_SECRETSPEC_PROFILE",
+                Some("--secretspec-profile"),
+            ),
+        ),
+        (
+            "auth.secretspec.merge_profile",
+            quote_value(&config.merge_profile.value),
+            format_provenance(
+                &config.merge_profile.provenance,
+                home_dir,
+                "GIT_MARSHAL_AUTH_SECRETSPEC_MERGE_PROFILE",
+                None,
+            ),
+        ),
+        (
+            "auth.secretspec.secret",
+            quote_value(&config.secret.value),
+            format_provenance(
+                &config.secret.provenance,
+                home_dir,
+                "GIT_MARSHAL_AUTH_SECRETSPEC_SECRET",
+                Some("--secretspec-secret"),
+            ),
+        ),
+    ];
+
+    rows.into_iter()
+        .map(|(key, value, comment)| format!("{key} = {value}  # {comment}\n"))
+        .collect()
+}
+
+fn format_provenance(
+    provenance: &ConfigProvenance,
+    home_dir: Option<&Path>,
+    env_var: &str,
+    cli_flag: Option<&str>,
+) -> String {
+    match provenance.layer {
+        ConfigLayer::Defaults => "defaults".to_owned(),
+        ConfigLayer::User => match &provenance.source_path {
+            Some(path) => format!("user: {}", abbreviate_home(path, home_dir)),
+            None => "user".to_owned(),
+        },
+        ConfigLayer::Project => match &provenance.source_path {
+            Some(path) => format!("project: {}", abbreviate_home(path, home_dir)),
+            None => "project".to_owned(),
+        },
+        ConfigLayer::Env => format!("env: {env_var}"),
+        ConfigLayer::Cli => match cli_flag {
+            Some(flag) => format!("cli: {flag}"),
+            None => "cli".to_owned(),
+        },
+    }
+}
+
 /// Formats the transparency notice written to `stderr` before invoking
 /// `secretspec`, abbreviating `home_dir` to `~` when possible.
 #[must_use]
@@ -1776,5 +1856,55 @@ secret = "GH_PAT"
             }
         }
         assert_eq!(key_count, 4);
+    }
+
+    #[test]
+    fn formats_effective_config_with_provenance_comments_and_home_abbreviation()
+    -> Result<(), AuthError> {
+        let home = PathBuf::from("/example/home");
+        let user_path = home.join(".config/git-marshal/config.toml");
+        let project_path = PathBuf::from("/work/repo/.git-marshal.toml");
+        let inputs = ConfigInputs {
+            home_dir: Some(home.clone()),
+            user_config: Some((
+                user_path,
+                "[auth.secretspec]\nfile = \"~/.config/secretspec/github.toml\"\nprofile = \"work\"\n"
+                    .to_owned(),
+            )),
+            project_config: Some((
+                project_path,
+                "[auth.secretspec]\nmerge_profile = \"release-merge\"\n".to_owned(),
+            )),
+            env: ConfigEnvOverrides {
+                secret: Some("CUSTOM_GH_TOKEN".to_owned()),
+                ..ConfigEnvOverrides::default()
+            },
+            ..ConfigInputs::default()
+        };
+
+        let effective = resolve_effective_config(&inputs, &AuthFlags::default())?;
+        let rendered = format_effective_config(&effective, Some(&home));
+        assert_eq!(
+            rendered,
+            concat!(
+                "auth.secretspec.file = \"~/.config/secretspec/github.toml\"  # user: ~/.config/git-marshal/config.toml\n",
+                "auth.secretspec.profile = \"work\"  # user: ~/.config/git-marshal/config.toml\n",
+                "auth.secretspec.merge_profile = \"release-merge\"  # project: /work/repo/.git-marshal.toml\n",
+                "auth.secretspec.secret = \"CUSTOM_GH_TOKEN\"  # env: GIT_MARSHAL_AUTH_SECRETSPEC_SECRET\n",
+            )
+        );
+
+        let defaults = load_shipped_defaults()?;
+        let rendered_defaults = format_effective_config(&defaults, Some(&home));
+        assert_eq!(
+            rendered_defaults,
+            concat!(
+                "auth.secretspec.file = \"\"  # defaults\n",
+                "auth.secretspec.profile = \"default\"  # defaults\n",
+                "auth.secretspec.merge_profile = \"pull-request-merge\"  # defaults\n",
+                "auth.secretspec.secret = \"GITHUB_TOKEN\"  # defaults\n",
+            )
+        );
+        Ok(())
     }
 }
