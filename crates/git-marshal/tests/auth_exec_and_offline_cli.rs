@@ -1,0 +1,239 @@
+#![forbid(unsafe_code)]
+
+use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+fn write_executable(path: &Path, script: &str) -> Result<(), Box<dyn std::error::Error>> {
+    std::fs::write(path, script)?;
+    let mut perms = std::fs::metadata(path)?.permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(path, perms)?;
+    Ok(())
+}
+
+fn run_git(dir: &Path, args: &[&str]) -> Result<(), Box<dyn std::error::Error>> {
+    let output = Command::new("git")
+        .current_dir(dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .env("GIT_AUTHOR_NAME", "Test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.com")
+        .env("GIT_COMMITTER_NAME", "Test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.com")
+        .args(args)
+        .output()?;
+    if !output.status.success() {
+        return Err(format!(
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        )
+        .into());
+    }
+    Ok(())
+}
+
+#[test]
+fn auth_exec_injects_token_unsets_gh_token_on_merge_and_forwards_exit_code()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let bin_dir = dir.path().join("bin");
+    std::fs::create_dir_all(&bin_dir)?;
+
+    let secretspec_file = dir.path().join("secretspec.toml");
+    std::fs::write(
+        &secretspec_file,
+        "[profiles.default]\nGITHUB_TOKEN = {}\n\n[profiles.pull-request-merge]\nGITHUB_TOKEN = {}\n",
+    )?;
+
+    let stub_secretspec = bin_dir.join("secretspec");
+    write_executable(
+        &stub_secretspec,
+        "#!/bin/sh\n\
+         profile=\"\"\n\
+         reason=\"\"\n\
+         while [ \"$#\" -gt 0 ]; do\n\
+           case \"$1\" in\n\
+             --profile) profile=\"$2\"; shift 2 ;;\n\
+             --reason) reason=\"$2\"; shift 2 ;;\n\
+             --file) shift 2 ;;\n\
+             *) shift ;;\n\
+           esac\n\
+         done\n\
+         if [ \"$profile\" = \"pull-request-merge\" ]; then\n\
+           printf 'stub-merge-secret-xyz\\n'\n\
+         else\n\
+           printf 'stub-standard-secret-abc\\n'\n\
+         fi\n",
+    )?;
+
+    let probe_child = bin_dir.join("probe-child");
+    write_executable(
+        &probe_child,
+        "#!/bin/sh\n\
+         printf 'GITHUB_TOKEN=%s\\nGH_TOKEN=%s\\nARG=%s\\n' \"${GITHUB_TOKEN:-<unset>}\" \"${GH_TOKEN:-<unset>}\" \"${1:-}\"\n\
+         exit \"${2:-0}\"\n",
+    )?;
+
+    let path_env = format!("{}:/bin:/usr/bin", bin_dir.display());
+
+    // 1. Standard scope: falls back to stub secretspec, emits stderr notice without token,
+    // injects GITHUB_TOKEN, and forwards non-zero exit code 42.
+    let std_out = Command::new(env!("CARGO_BIN_EXE_git-marshal"))
+        .current_dir(dir.path())
+        .env_clear()
+        .env("PATH", &path_env)
+        .args([
+            "auth",
+            "exec",
+            "--reason",
+            "check child",
+            "--",
+            &probe_child.display().to_string(),
+            "hello",
+            "42",
+        ])
+        .output()?;
+
+    assert_eq!(std_out.status.code(), Some(42));
+    let std_stdout = String::from_utf8_lossy(&std_out.stdout);
+    let std_stderr = String::from_utf8_lossy(&std_out.stderr);
+    assert!(std_stdout.contains("GITHUB_TOKEN=stub-standard-secret-abc"));
+    assert!(std_stdout.contains("ARG=hello"));
+    assert!(std_stderr.contains("auth: reading GITHUB_TOKEN via secretspec"));
+    assert!(std_stderr.contains("profile=default"));
+    assert!(std_stderr.contains("reason=\"check child\""));
+    assert!(!std_stderr.contains("stub-standard-secret-abc"));
+
+    // 2. Merge scope with GH_TOKEN set in parent env: skips GH_TOKEN, invokes merge profile,
+    // injects merge GITHUB_TOKEN, unsets GH_TOKEN in child env, and respects --quiet.
+    let merge_out = Command::new(env!("CARGO_BIN_EXE_git-marshal"))
+        .current_dir(dir.path())
+        .env_clear()
+        .env("PATH", &path_env)
+        .env("GH_TOKEN", "everyday-non-merge-token")
+        .args([
+            "auth",
+            "exec",
+            "--scope",
+            "merge",
+            "--quiet",
+            "--",
+            &probe_child.display().to_string(),
+            "merge-arg",
+            "0",
+        ])
+        .output()?;
+
+    assert_eq!(merge_out.status.code(), Some(0));
+    let merge_stdout = String::from_utf8_lossy(&merge_out.stdout);
+    let merge_stderr = String::from_utf8_lossy(&merge_out.stderr);
+    assert!(merge_stdout.contains("GITHUB_TOKEN=stub-merge-secret-xyz"));
+    assert!(merge_stdout.contains("GH_TOKEN=<unset>"));
+    assert!(merge_stdout.contains("ARG=merge-arg"));
+    assert!(merge_stderr.is_empty());
+    Ok(())
+}
+
+#[test]
+fn offline_subcommands_succeed_with_empty_env_and_no_secretspec_on_path()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+
+    // Prepare a real local git repository for `render`.
+    let repo_dir = dir.path().join("repo");
+    std::fs::create_dir_all(&repo_dir)?;
+    run_git(&repo_dir, &["init", "-b", "master"])?;
+    run_git(
+        &repo_dir,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/octocat/example.git",
+        ],
+    )?;
+    std::fs::write(repo_dir.join("a.txt"), "base\n")?;
+    run_git(&repo_dir, &["add", "a.txt"])?;
+    run_git(&repo_dir, &["commit", "-m", "Initial commit"])?;
+    run_git(&repo_dir, &["checkout", "-b", "feat"])?;
+    std::fs::write(repo_dir.join("b.txt"), "feat\n")?;
+    run_git(&repo_dir, &["add", "b.txt"])?;
+    run_git(
+        &repo_dir,
+        &["commit", "-m", "Add offline test\n\nBody text."],
+    )?;
+
+    // 1. `render`
+    let render_out = Command::new(env!("CARGO_BIN_EXE_git-marshal"))
+        .current_dir(&repo_dir)
+        .env_clear()
+        .arg("render")
+        .output()?;
+    assert!(
+        render_out.status.success(),
+        "render stderr: {}",
+        String::from_utf8_lossy(&render_out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&render_out.stdout).starts_with("Add offline test\n\n"));
+
+    // 2. `guard`
+    let mut guard_child = Command::new(env!("CARGO_BIN_EXE_git-marshal"))
+        .current_dir(dir.path())
+        .env_clear()
+        .arg("guard")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = guard_child.stdin.take() {
+        stdin.write_all(br#"{"tool_input":{"command":"git status"}}"#)?;
+    }
+    let guard_out = guard_child.wait_with_output()?;
+    assert!(
+        guard_out.status.success(),
+        "guard stderr: {}",
+        String::from_utf8_lossy(&guard_out.stderr)
+    );
+
+    // 3. `stack status`
+    let plan_path = dir.path().join("plan.json");
+    let journal_path = dir.path().join("journal.jsonl");
+    std::fs::write(
+        &plan_path,
+        r#"{"base_branch":"master","layers":[{"id":"layer-1","branch":"feat","source_ref":"feat"}]}"#,
+    )?;
+    std::fs::write(&journal_path, "")?;
+    let stack_out = Command::new(env!("CARGO_BIN_EXE_git-marshal"))
+        .current_dir(dir.path())
+        .env_clear()
+        .args([
+            "stack",
+            "status",
+            "--plan",
+            &plan_path.display().to_string(),
+            "--journal",
+            &journal_path.display().to_string(),
+        ])
+        .output()?;
+    assert!(
+        stack_out.status.success(),
+        "stack status stderr: {}",
+        String::from_utf8_lossy(&stack_out.stderr)
+    );
+
+    // 4. `config show`
+    let config_out = Command::new(env!("CARGO_BIN_EXE_git-marshal"))
+        .current_dir(&repo_dir)
+        .env_clear()
+        .args(["config", "show"])
+        .output()?;
+    assert!(
+        config_out.status.success(),
+        "config show stderr: {}",
+        String::from_utf8_lossy(&config_out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&config_out.stdout).contains("auth.secretspec.profile"));
+    Ok(())
+}
