@@ -19,7 +19,9 @@ use crate::body::edit::{EditBodyOutcome, edit_body_optimistic};
 use crate::body::guard::{GuardMode, evaluate_hook_payload, mode_from_preferences};
 use crate::close::{CliCloseArchiveEdge, CloseOutcome, CloseRequest, execute_close};
 use crate::git::LocalRepo;
-use crate::prepare_commit_msg::{detect_attributions_from_env, prepare_commit_msg_file};
+use crate::prepare_commit_msg::{
+    detect_session_attributions_from_env, prepare_commit_msg_file_with_replace,
+};
 use crate::rewrite::{CliRewriteEdge, RewriteOutcome, RewriteRequest, execute_rewrite};
 use crate::stack::build::{GitStackWorktreeEdge, StackBuildConfig, StackBuildOutcome, build_stack};
 use crate::stack::model::{
@@ -1398,8 +1400,13 @@ fn run_prepare_commit_msg(msg_file: &Path, source: Option<&str>) -> i32 {
     if source == Some("merge") {
         return 0;
     }
-    let detected = detect_attributions_from_env();
-    match prepare_commit_msg_file(msg_file, source, &detected) {
+    let detected = detect_session_attributions_from_env();
+    match prepare_commit_msg_file_with_replace(
+        msg_file,
+        source,
+        &detected.attributions,
+        &detected.replace_harnesses,
+    ) {
         Ok(_) => 0,
         Err(err) => {
             eprintln!("failed to update {}: {err}", msg_file.display());
