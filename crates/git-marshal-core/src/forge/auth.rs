@@ -168,6 +168,7 @@ pub struct AuthInputs {
     pub gh_token: Option<String>,
     pub github_token: Option<String>,
     pub secretspec_profile_env: Option<String>,
+    pub secretspec_reason_env: Option<String>,
     pub home_dir: Option<PathBuf>,
     pub xdg_config_home: Option<PathBuf>,
     pub user_config: Option<(PathBuf, String)>,
@@ -201,6 +202,7 @@ impl fmt::Debug for AuthInputs {
                 &self.github_token.as_ref().map(|_| "<redacted>"),
             )
             .field("secretspec_profile_env", &self.secretspec_profile_env)
+            .field("secretspec_reason_env", &self.secretspec_reason_env)
             .field("home_dir", &self.home_dir)
             .field("xdg_config_home", &self.xdg_config_home)
             .field(
@@ -812,6 +814,71 @@ pub fn secretspec_declares_secret(toml_text: &str, profile: &str, secret: &str) 
         .is_some_and(|entries| entries.contains_key(secret))
 }
 
+/// Plans how a GitHub token will be resolved from a pre-resolved
+/// [`EffectiveConfig`] without performing I/O.
+#[must_use]
+pub fn plan_auth_with_config(
+    scope: AuthScope,
+    config: &EffectiveConfig,
+    reason: &str,
+    inputs: &AuthInputs,
+) -> AuthPlan {
+    if scope == AuthScope::Standard {
+        if non_empty_str(inputs.gh_token.as_deref()).is_some() {
+            return AuthPlan::EnvVar { name: "GH_TOKEN" };
+        }
+        if non_empty_str(inputs.github_token.as_deref()).is_some() {
+            return AuthPlan::EnvVar {
+                name: "GITHUB_TOKEN",
+            };
+        }
+    }
+
+    let profile = if config.profile.provenance.layer == ConfigLayer::Cli {
+        config.profile.value.clone()
+    } else if scope == AuthScope::Merge {
+        non_empty_str(inputs.secretspec_profile_env.as_deref())
+            .map_or_else(|| config.merge_profile.value.clone(), str::to_owned)
+    } else {
+        config.profile.value.clone()
+    };
+
+    let secret = config.secret.value.clone();
+    let effective_reason = non_empty_str(inputs.secretspec_reason_env.as_deref())
+        .unwrap_or(reason)
+        .to_owned();
+
+    let resolved_file = if let Some(config_file) = &config.file.value {
+        let source = match config.file.provenance.layer {
+            ConfigLayer::Cli => AuthSource::CliFlag,
+            ConfigLayer::Env => AuthSource::EnvVar,
+            ConfigLayer::Project => AuthSource::ProjectConfig,
+            ConfigLayer::User | ConfigLayer::Defaults => AuthSource::UserConfig,
+        };
+        Some((config_file.clone(), source))
+    } else if let Some((project_file, project_toml)) = &inputs.project_secretspec
+        && secretspec_declares_secret(project_toml, &profile, &secret)
+    {
+        Some((project_file.clone(), AuthSource::ProjectAutoDiscovery))
+    } else {
+        inputs
+            .user_secretspec_path
+            .as_ref()
+            .map(|user_file| (user_file.clone(), AuthSource::UserAutoDiscovery))
+    };
+
+    match resolved_file {
+        Some((file, source)) => AuthPlan::SecretSpec {
+            file,
+            profile,
+            secret,
+            reason: effective_reason,
+            source,
+        },
+        None => AuthPlan::Missing,
+    }
+}
+
 /// Plans how a GitHub token will be resolved without performing I/O.
 ///
 /// # Errors
@@ -835,47 +902,7 @@ pub fn plan_auth(
     }
 
     let config = resolve_effective_config(&inputs.config_inputs(), flags)?;
-
-    let profile = if config.profile.provenance.layer == ConfigLayer::Cli {
-        config.profile.value
-    } else if scope == AuthScope::Merge {
-        non_empty_str(inputs.secretspec_profile_env.as_deref())
-            .map_or(config.merge_profile.value, str::to_owned)
-    } else {
-        config.profile.value
-    };
-
-    let secret = config.secret.value;
-
-    let resolved_file = if let Some(config_file) = config.file.value {
-        let source = match config.file.provenance.layer {
-            ConfigLayer::Cli => AuthSource::CliFlag,
-            ConfigLayer::Env => AuthSource::EnvVar,
-            ConfigLayer::Project => AuthSource::ProjectConfig,
-            ConfigLayer::User | ConfigLayer::Defaults => AuthSource::UserConfig,
-        };
-        Some((config_file, source))
-    } else if let Some((project_file, project_toml)) = &inputs.project_secretspec
-        && secretspec_declares_secret(project_toml, &profile, &secret)
-    {
-        Some((project_file.clone(), AuthSource::ProjectAutoDiscovery))
-    } else {
-        inputs
-            .user_secretspec_path
-            .as_ref()
-            .map(|user_file| (user_file.clone(), AuthSource::UserAutoDiscovery))
-    };
-
-    match resolved_file {
-        Some((file, source)) => Ok(AuthPlan::SecretSpec {
-            file,
-            profile,
-            secret,
-            reason: reason.to_owned(),
-            source,
-        }),
-        None => Ok(AuthPlan::Missing),
-    }
+    Ok(plan_auth_with_config(scope, &config, reason, inputs))
 }
 
 /// Formats an [`EffectiveConfig`] as dotted TOML assignments with per-key
@@ -1160,6 +1187,7 @@ pub fn collect_auth_inputs(project_dir: &Path) -> AuthInputs {
     let gh_token = std::env::var("GH_TOKEN").ok();
     let github_token = std::env::var("GITHUB_TOKEN").ok();
     let secretspec_profile_env = std::env::var("SECRETSPEC_PROFILE").ok();
+    let secretspec_reason_env = std::env::var("SECRETSPEC_REASON").ok();
     let config = collect_config_inputs(project_dir);
 
     let proj_secretspec_path = project_secretspec_path(project_dir);
@@ -1177,6 +1205,7 @@ pub fn collect_auth_inputs(project_dir: &Path) -> AuthInputs {
         gh_token,
         github_token,
         secretspec_profile_env,
+        secretspec_reason_env,
         home_dir: config.home_dir,
         xdg_config_home: config.xdg_config_home,
         user_config: config.user_config,
@@ -1292,7 +1321,9 @@ mod tests {
         let inputs = AuthInputs {
             gh_token: Some("gh-token-value".to_owned()),
             github_token: Some("github-token-value".to_owned()),
-            user_secretspec_path: Some(PathBuf::from("/home/dev/.config/secretspec/github.toml")),
+            user_secretspec_path: Some(PathBuf::from(
+                "/example/home/.config/secretspec/github.toml",
+            )),
             ..AuthInputs::default()
         };
         let flags = AuthFlags {
@@ -1325,8 +1356,10 @@ mod tests {
     fn merge_scope_skips_env_vars_and_uses_merge_profile() -> Result<(), AuthError> {
         let inputs = AuthInputs {
             gh_token: Some("everyday-token".to_owned()),
-            home_dir: Some(PathBuf::from("/home/dev")),
-            user_secretspec_path: Some(PathBuf::from("/home/dev/.config/secretspec/github.toml")),
+            home_dir: Some(PathBuf::from("/example/home")),
+            user_secretspec_path: Some(PathBuf::from(
+                "/example/home/.config/secretspec/github.toml",
+            )),
             ..AuthInputs::default()
         };
 
@@ -1339,7 +1372,7 @@ mod tests {
         assert_eq!(
             plan,
             AuthPlan::SecretSpec {
-                file: PathBuf::from("/home/dev/.config/secretspec/github.toml"),
+                file: PathBuf::from("/example/home/.config/secretspec/github.toml"),
                 profile: "pull-request-merge".to_owned(),
                 secret: "GITHUB_TOKEN".to_owned(),
                 reason: "merge owner/repo#42".to_owned(),
@@ -1352,9 +1385,9 @@ mod tests {
     #[test]
     fn cli_flags_override_config_and_auto_discovery() -> Result<(), AuthError> {
         let inputs = AuthInputs {
-            home_dir: Some(PathBuf::from("/home/dev")),
+            home_dir: Some(PathBuf::from("/example/home")),
             user_config: Some((
-                PathBuf::from("/home/dev/.config/git-marshal/config.toml"),
+                PathBuf::from("/example/home/.config/git-marshal/config.toml"),
                 r#"
 [auth.secretspec]
 file = "~/.config/secretspec/from-user.toml"
@@ -1379,7 +1412,7 @@ secret = "USER_TOKEN"
         assert_eq!(
             plan,
             AuthPlan::SecretSpec {
-                file: PathBuf::from("/home/dev/custom.toml"),
+                file: PathBuf::from("/example/home/custom.toml"),
                 profile: "flag-prof".to_owned(),
                 secret: "FLAG_TOKEN".to_owned(),
                 reason: "sync owner/repo".to_owned(),
@@ -1596,7 +1629,7 @@ secret = "GH_PAT"
     #[test]
     fn auto_discovery_prefers_project_secretspec_only_when_secret_is_declared()
     -> Result<(), AuthError> {
-        let user_file = PathBuf::from("/home/dev/.config/secretspec/github.toml");
+        let user_file = PathBuf::from("/example/home/.config/secretspec/github.toml");
 
         let declaring = AuthInputs {
             project_secretspec: Some((
@@ -1661,9 +1694,9 @@ secret = "GH_PAT"
 
     #[test]
     fn formats_stderr_notice_with_home_abbreviation() {
-        let home = Path::new("/home/dev");
+        let home = Path::new("/example/home");
         let plan = AuthPlan::SecretSpec {
-            file: PathBuf::from("/home/dev/.config/secretspec/github.toml"),
+            file: PathBuf::from("/example/home/.config/secretspec/github.toml"),
             profile: "default".to_owned(),
             secret: "GITHUB_TOKEN".to_owned(),
             reason: "git-marshal status owner/repo".to_owned(),
@@ -1685,16 +1718,18 @@ secret = "GH_PAT"
             None
         );
         assert_eq!(
-            abbreviate_home(Path::new("/home/dev2/file.toml"), Some(home)),
-            "/home/dev2/file.toml"
+            abbreviate_home(Path::new("/example/home2/file.toml"), Some(home)),
+            "/example/home2/file.toml"
         );
     }
 
     #[test]
     fn mocked_runner_receives_exact_arguments_and_emits_notice() -> Result<(), AuthError> {
         let inputs = AuthInputs {
-            home_dir: Some(PathBuf::from("/home/dev")),
-            user_secretspec_path: Some(PathBuf::from("/home/dev/.config/secretspec/github.toml")),
+            home_dir: Some(PathBuf::from("/example/home")),
+            user_secretspec_path: Some(PathBuf::from(
+                "/example/home/.config/secretspec/github.toml",
+            )),
             ..AuthInputs::default()
         };
         let plan = plan_auth(
@@ -1728,7 +1763,7 @@ secret = "GH_PAT"
         assert_eq!(calls.len(), 1);
         assert_eq!(
             calls[0].file,
-            PathBuf::from("/home/dev/.config/secretspec/github.toml")
+            PathBuf::from("/example/home/.config/secretspec/github.toml")
         );
         assert_eq!(calls[0].profile, "default");
         assert_eq!(calls[0].secret, "GITHUB_TOKEN");
@@ -1739,8 +1774,10 @@ secret = "GH_PAT"
     #[test]
     fn quiet_suppresses_stderr_notice_and_errors_are_clear() -> Result<(), AuthError> {
         let inputs = AuthInputs {
-            home_dir: Some(PathBuf::from("/home/dev")),
-            user_secretspec_path: Some(PathBuf::from("/home/dev/.config/secretspec/github.toml")),
+            home_dir: Some(PathBuf::from("/example/home")),
+            user_secretspec_path: Some(PathBuf::from(
+                "/example/home/.config/secretspec/github.toml",
+            )),
             ..AuthInputs::default()
         };
         let plan = plan_auth(
@@ -1792,6 +1829,106 @@ secret = "GH_PAT"
         assert!(!debug.contains("super-secret-gh"));
         assert!(!debug.contains("super-secret-github"));
         assert!(debug.contains("<redacted>"));
+    }
+
+    #[test]
+    fn secretspec_reason_env_overrides_automatic_reason_when_non_empty() -> Result<(), AuthError> {
+        let user_file = PathBuf::from("/example/home/.config/secretspec/github.toml");
+        let base_inputs = AuthInputs {
+            user_secretspec_path: Some(user_file.clone()),
+            ..AuthInputs::default()
+        };
+
+        let override_inputs = AuthInputs {
+            secretspec_reason_env: Some("  custom caller reason  ".to_owned()),
+            ..base_inputs.clone()
+        };
+        let plan_override = plan_auth(
+            AuthScope::Standard,
+            &AuthFlags::default(),
+            "git-marshal sync owner/repo",
+            &override_inputs,
+        )?;
+        assert_eq!(
+            plan_override,
+            AuthPlan::SecretSpec {
+                file: user_file.clone(),
+                profile: "default".to_owned(),
+                secret: "GITHUB_TOKEN".to_owned(),
+                reason: "custom caller reason".to_owned(),
+                source: AuthSource::UserAutoDiscovery,
+            }
+        );
+
+        let blank_inputs = AuthInputs {
+            secretspec_reason_env: Some("   ".to_owned()),
+            ..base_inputs
+        };
+        let plan_default = plan_auth(
+            AuthScope::Standard,
+            &AuthFlags::default(),
+            "git-marshal sync owner/repo",
+            &blank_inputs,
+        )?;
+        assert_eq!(
+            plan_default,
+            AuthPlan::SecretSpec {
+                file: user_file,
+                profile: "default".to_owned(),
+                secret: "GITHUB_TOKEN".to_owned(),
+                reason: "git-marshal sync owner/repo".to_owned(),
+                source: AuthSource::UserAutoDiscovery,
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn runner_failure_does_not_retry_and_errors_never_leak_token_bytes() -> Result<(), AuthError> {
+        let inputs = AuthInputs {
+            home_dir: Some(PathBuf::from("/example/home")),
+            user_secretspec_path: Some(PathBuf::from(
+                "/example/home/.config/secretspec/github.toml",
+            )),
+            ..AuthInputs::default()
+        };
+        let plan = plan_auth(
+            AuthScope::Merge,
+            &AuthFlags::default(),
+            "git-merge-train merge",
+            &inputs,
+        )?;
+        let runner = MockRunner::returning_err(AuthError::SecretSpecFailed {
+            file: PathBuf::from("/example/home/.config/secretspec/github.toml"),
+            profile: "pull-request-merge".to_owned(),
+            secret: "GITHUB_TOKEN".to_owned(),
+            exit_code: Some(1),
+            stderr: "biometric prompt cancelled".to_owned(),
+        });
+        let mut stderr_buf = Vec::new();
+
+        let result = resolve_token_with_runner(
+            AuthScope::Merge,
+            &plan,
+            &inputs,
+            &runner,
+            false,
+            &mut stderr_buf,
+        );
+        assert!(matches!(result, Err(AuthError::SecretSpecFailed { .. })));
+        assert_eq!(runner.recorded.borrow().len(), 1);
+        assert!(!stderr_buf.is_empty());
+
+        let err = match result {
+            Err(err) => err,
+            Ok(_) => return Ok(()),
+        };
+        let display = err.to_string();
+        let debug = format!("{err:?}");
+        assert!(display.contains("biometric prompt cancelled"));
+        assert!(!display.contains("ghp_"));
+        assert!(!debug.contains("ghp_"));
+        Ok(())
     }
 
     #[test]
