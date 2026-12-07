@@ -19,14 +19,9 @@ use std::process::Command;
 use serde::Deserialize;
 use thiserror::Error;
 
-/// Default SecretSpec profile for standard pull-request operations.
-pub const DEFAULT_SECRETSPEC_PROFILE: &str = "default";
-
-/// Default SecretSpec profile for elevated merge operations.
-pub const DEFAULT_SECRETSPEC_MERGE_PROFILE: &str = "pull-request-merge";
-
-/// Default SecretSpec secret key name.
-pub const DEFAULT_SECRETSPEC_SECRET: &str = "GITHUB_TOKEN";
+/// Embedded shipped default configuration parsed as the base layer on every
+/// configuration load.
+pub const SHIPPED_DEFAULTS_TOML: &str = include_str!("defaults.toml");
 
 /// Operation scope controlling whether environment variables may satisfy auth
 /// and which default SecretSpec profile is selected.
@@ -82,17 +77,6 @@ pub struct SecretSpecConfig {
     pub profile: String,
     pub merge_profile: String,
     pub secret: String,
-}
-
-impl Default for SecretSpecConfig {
-    fn default() -> Self {
-        Self {
-            file: None,
-            profile: DEFAULT_SECRETSPEC_PROFILE.to_owned(),
-            merge_profile: DEFAULT_SECRETSPEC_MERGE_PROFILE.to_owned(),
-            secret: DEFAULT_SECRETSPEC_SECRET.to_owned(),
-        }
-    }
 }
 
 /// Snapshot of environment variables and probed configuration files passed into
@@ -278,6 +262,61 @@ pub fn abbreviate_home(path: &Path, home_dir: Option<&Path>) -> String {
     path.display().to_string()
 }
 
+/// Parses [`SHIPPED_DEFAULTS_TOML`] as the base [`SecretSpecConfig`].
+///
+/// # Errors
+///
+/// Returns [`AuthError::InvalidConfig`] if the embedded defaults fail to parse
+/// or omit any required default key.
+pub fn load_shipped_defaults() -> Result<SecretSpecConfig, AuthError> {
+    let defaults_path = Path::new("<shipped defaults>");
+    let parsed: ConfigFile =
+        toml::from_str(SHIPPED_DEFAULTS_TOML).map_err(|err| AuthError::InvalidConfig {
+            path: defaults_path.to_path_buf(),
+            detail: err.to_string(),
+        })?;
+    let partial = parsed
+        .auth
+        .and_then(|auth| auth.secretspec)
+        .ok_or_else(|| AuthError::InvalidConfig {
+            path: defaults_path.to_path_buf(),
+            detail: "missing [auth.secretspec] table in shipped defaults".to_owned(),
+        })?;
+
+    let file = partial
+        .file
+        .filter(|value| !value.trim().is_empty())
+        .map(|value| (PathBuf::from(value), AuthSource::UserConfig));
+    let profile = partial
+        .profile
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| AuthError::InvalidConfig {
+            path: defaults_path.to_path_buf(),
+            detail: "missing auth.secretspec.profile in shipped defaults".to_owned(),
+        })?;
+    let merge_profile = partial
+        .merge_profile
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| AuthError::InvalidConfig {
+            path: defaults_path.to_path_buf(),
+            detail: "missing auth.secretspec.merge_profile in shipped defaults".to_owned(),
+        })?;
+    let secret = partial
+        .secret
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| AuthError::InvalidConfig {
+            path: defaults_path.to_path_buf(),
+            detail: "missing auth.secretspec.secret in shipped defaults".to_owned(),
+        })?;
+
+    Ok(SecretSpecConfig {
+        file,
+        profile,
+        merge_profile,
+        secret,
+    })
+}
+
 /// Merges optional user and project TOML config files over shipped defaults.
 ///
 /// # Errors
@@ -288,7 +327,7 @@ pub fn merge_config(
     project_config: Option<(&Path, &str)>,
     home_dir: Option<&Path>,
 ) -> Result<SecretSpecConfig, AuthError> {
-    let mut config = SecretSpecConfig::default();
+    let mut config = load_shipped_defaults()?;
 
     if let Some((path, text)) = user_config {
         apply_partial_config(&mut config, path, text, AuthSource::UserConfig, home_dir)?;
@@ -783,8 +822,8 @@ mod tests {
             plan,
             AuthPlan::SecretSpec {
                 file: PathBuf::from("/home/dev/.config/secretspec/github.toml"),
-                profile: DEFAULT_SECRETSPEC_MERGE_PROFILE.to_owned(),
-                secret: DEFAULT_SECRETSPEC_SECRET.to_owned(),
+                profile: "pull-request-merge".to_owned(),
+                secret: "GITHUB_TOKEN".to_owned(),
                 reason: "merge owner/repo#42".to_owned(),
                 source: AuthSource::UserAutoDiscovery,
             }
@@ -1067,5 +1106,68 @@ secret = "GH_PAT"
         assert!(!debug.contains("super-secret-gh"));
         assert!(!debug.contains("super-secret-github"));
         assert!(debug.contains("<redacted>"));
+    }
+
+    #[test]
+    fn shipped_defaults_toml_parses_and_matches_schema_keys() -> Result<(), AuthError> {
+        let table: toml::Table =
+            toml::from_str(SHIPPED_DEFAULTS_TOML).map_err(|err| AuthError::InvalidConfig {
+                path: PathBuf::from("defaults.toml"),
+                detail: err.to_string(),
+            })?;
+        let top_keys: Vec<&str> = table.keys().map(String::as_str).collect();
+        assert_eq!(top_keys, vec!["auth"]);
+
+        let auth_table = table
+            .get("auth")
+            .and_then(toml::Value::as_table)
+            .ok_or_else(|| AuthError::InvalidConfig {
+                path: PathBuf::from("defaults.toml"),
+                detail: "missing [auth] table".to_owned(),
+            })?;
+        let auth_keys: Vec<&str> = auth_table.keys().map(String::as_str).collect();
+        assert_eq!(auth_keys, vec!["secretspec"]);
+
+        let secretspec_table = auth_table
+            .get("secretspec")
+            .and_then(toml::Value::as_table)
+            .ok_or_else(|| AuthError::InvalidConfig {
+                path: PathBuf::from("defaults.toml"),
+                detail: "missing [auth.secretspec] table".to_owned(),
+            })?;
+        let mut key_names: Vec<&str> = secretspec_table.keys().map(String::as_str).collect();
+        key_names.sort_unstable();
+        assert_eq!(
+            key_names,
+            vec!["file", "merge_profile", "profile", "secret"]
+        );
+
+        let defaults = load_shipped_defaults()?;
+        assert_eq!(defaults.file, None);
+        assert_eq!(defaults.profile, "default");
+        assert_eq!(defaults.merge_profile, "pull-request-merge");
+        assert_eq!(defaults.secret, "GITHUB_TOKEN");
+        Ok(())
+    }
+
+    #[test]
+    fn shipped_defaults_toml_has_doc_comment_above_every_key() {
+        let lines: Vec<&str> = SHIPPED_DEFAULTS_TOML.lines().collect();
+        let mut key_count = 0usize;
+        for (idx, raw) in lines.iter().enumerate() {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('[') {
+                continue;
+            }
+            if trimmed.contains('=') {
+                key_count += 1;
+                let prev = idx.checked_sub(1).and_then(|i| lines.get(i)).copied();
+                assert!(
+                    prev.is_some_and(|line| line.trim_start().starts_with('#')),
+                    "expected a doc comment immediately above `{trimmed}`"
+                );
+            }
+        }
+        assert_eq!(key_count, 4);
     }
 }

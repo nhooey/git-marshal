@@ -1,0 +1,26 @@
+# Shipped default configuration for git-marshal and git-merge-train.
+# Copy any section you want to override into:
+#   - ${XDG_CONFIG_HOME:-~/.config}/git-marshal/config.toml (user layer)
+#   - <repo-root>/.git-marshal.toml (project layer)
+
+[auth.secretspec]
+# Path to a SecretSpec TOML manifest (supports leading `~/`).
+# Set to a non-empty path to pin a specific manifest, or "" (unset) to enable
+# auto-discovery (./secretspec.toml, then ~/.config/secretspec/github.toml).
+file = ""
+
+# SecretSpec profile name for standard pull-request operations.
+# Allowed values: any non-empty profile name declared in the SecretSpec manifest.
+# Cannot be left empty.
+profile = "default"
+
+# SecretSpec profile name for elevated merge operations in git-merge-train and
+# `git-marshal auth exec --scope merge`.
+# Allowed values: any non-empty profile name declared in the SecretSpec manifest.
+# Cannot be left empty.
+merge_profile = "pull-request-merge"
+
+# Secret key name read from the selected SecretSpec profile.
+# Allowed values: any non-empty secret key declared under the active profile.
+# Cannot be left empty.
+secret = "GITHUB_TOKEN"
