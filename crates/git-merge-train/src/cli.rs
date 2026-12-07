@@ -3,7 +3,10 @@
 use std::path::{Path, PathBuf};
 
 use clap::{Args, Parser, Subcommand};
-use git_marshal_core::forge::auth::AuthFlags;
+use git_marshal_core::forge::auth::{
+    AuthFlags, SHIPPED_DEFAULTS_TOML, collect_config_inputs, format_effective_config,
+    resolve_effective_config,
+};
 
 use crate::executor::{check_merge_auth_preflight, post_merge_sync_checkout};
 use crate::journal::TrainJournal;
@@ -127,6 +130,22 @@ enum Command {
         #[command(subcommand)]
         action: JournalCommand,
     },
+
+    /// Inspect effective or shipped default configuration without reading credentials.
+    Config {
+        #[command(subcommand)]
+        action: ConfigCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ConfigCommand {
+    /// Print effective configuration with per-key provenance, or shipped defaults with `--defaults`.
+    Show {
+        /// Print the shipped defaults.toml file verbatim with doc comments.
+        #[arg(long)]
+        defaults: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -180,6 +199,9 @@ pub fn run() -> i32 {
         Command::Journal { action } => match action {
             JournalCommand::Status { file } => run_journal_status(&file),
             JournalCommand::Recover { file } => run_journal_recover(&file),
+        },
+        Command::Config { action } => match action {
+            ConfigCommand::Show { defaults } => run_config_show(defaults, &auth_flags),
         },
     }
 }
@@ -383,6 +405,28 @@ fn run_journal_recover(path: &Path) -> i32 {
     }
 }
 
+fn run_config_show(defaults: bool, auth_flags: &AuthFlags) -> i32 {
+    if defaults {
+        print!("{SHIPPED_DEFAULTS_TOML}");
+        return 0;
+    }
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let inputs = collect_config_inputs(&cwd);
+    match resolve_effective_config(&inputs, auth_flags) {
+        Ok(effective) => {
+            print!(
+                "{}",
+                format_effective_config(&effective, inputs.home_dir.as_deref())
+            );
+            0
+        }
+        Err(err) => {
+            eprintln!("{err}");
+            2
+        }
+    }
+}
+
 fn read_json<T: serde::de::DeserializeOwned>(path: &Path, label: &str) -> Result<T, String> {
     let text = std::fs::read_to_string(path)
         .map_err(|err| format!("failed to read {label} {}: {err}", path.display()))?;
@@ -400,5 +444,30 @@ fn print_json<T: serde::Serialize>(value: &T) -> i32 {
             eprintln!("failed to serialize JSON output: {err}");
             1
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_show_cli_parses_effective_and_defaults_modes() -> Result<(), clap::Error> {
+        let effective = Cli::try_parse_from(["git-merge-train", "config", "show"])?;
+        assert!(matches!(
+            effective.command,
+            Some(Command::Config {
+                action: ConfigCommand::Show { defaults: false }
+            })
+        ));
+
+        let defaults = Cli::try_parse_from(["git-merge-train", "config", "show", "--defaults"])?;
+        assert!(matches!(
+            defaults.command,
+            Some(Command::Config {
+                action: ConfigCommand::Show { defaults: true }
+            })
+        ));
+        Ok(())
     }
 }

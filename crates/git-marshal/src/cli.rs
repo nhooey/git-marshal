@@ -5,7 +5,10 @@ use std::path::{Path, PathBuf};
 
 use clap::builder::{OsStringValueParser, TypedValueParser as _};
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use git_marshal_core::forge::auth::{AuthFlags, AuthScope, resolve_github_token};
+use git_marshal_core::forge::auth::{
+    AuthFlags, AuthScope, SHIPPED_DEFAULTS_TOML, collect_config_inputs, format_effective_config,
+    resolve_effective_config, resolve_github_token,
+};
 use git_marshal_core::forge::github::GitHubForge;
 use git_marshal_core::forge::{Forge, RepoId};
 use git_marshal_core::journal::JournalFile;
@@ -256,6 +259,12 @@ enum Command {
         mode: Option<GuardModeArg>,
     },
 
+    /// Inspect effective or shipped default configuration without reading credentials.
+    Config {
+        #[command(subcommand)]
+        action: ConfigCommand,
+    },
+
     /// Stamp `Assisted-by: <harness>:<model>` into a commit message file from live agent metadata.
     PrepareCommitMsg {
         /// Path to the commit message file passed by git's `prepare-commit-msg` hook.
@@ -266,6 +275,16 @@ enum Command {
 
         /// Optional commit SHA passed by git when amending or using `-c`/`-C`.
         sha: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ConfigCommand {
+    /// Print effective configuration with per-key provenance, or shipped defaults with `--defaults`.
+    Show {
+        /// Print the shipped defaults.toml file verbatim with doc comments.
+        #[arg(long)]
+        defaults: bool,
     },
 }
 
@@ -528,6 +547,9 @@ pub fn run() -> i32 {
             StackCommand::Status { plan, journal } => run_stack_status(&plan, &journal),
         },
         Command::Guard { mode } => run_guard(mode),
+        Command::Config { action } => match action {
+            ConfigCommand::Show { defaults } => run_config_show(defaults, &auth_flags),
+        },
         Command::PrepareCommitMsg {
             msg_file,
             source,
@@ -1393,6 +1415,32 @@ fn run_guard(explicit_mode: Option<GuardModeArg>) -> i32 {
     0
 }
 
+fn run_config_show(defaults: bool, auth_flags: &AuthFlags) -> i32 {
+    if defaults {
+        print!("{SHIPPED_DEFAULTS_TOML}");
+        return 0;
+    }
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let project_dir = LocalRepo::discover(&cwd)
+        .ok()
+        .and_then(|local| local.workdir().map(Path::to_path_buf))
+        .unwrap_or(cwd);
+    let inputs = collect_config_inputs(&project_dir);
+    match resolve_effective_config(&inputs, auth_flags) {
+        Ok(effective) => {
+            print!(
+                "{}",
+                format_effective_config(&effective, inputs.home_dir.as_deref())
+            );
+            0
+        }
+        Err(err) => {
+            eprintln!("{err}");
+            2
+        }
+    }
+}
+
 fn run_prepare_commit_msg(msg_file: &Path, source: Option<&str>) -> i32 {
     if source == Some("merge") {
         return 0;
@@ -1645,6 +1693,26 @@ mod tests {
             repeated.command,
             Some(Command::Stack {
                 action: StackCommand::Status { .. }
+            })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn config_show_cli_parses_effective_and_defaults_modes() -> Result<(), clap::Error> {
+        let effective = Cli::try_parse_from(["git-marshal", "config", "show"])?;
+        assert!(matches!(
+            effective.command,
+            Some(Command::Config {
+                action: ConfigCommand::Show { defaults: false }
+            })
+        ));
+
+        let defaults = Cli::try_parse_from(["git-marshal", "config", "show", "--defaults"])?;
+        assert!(matches!(
+            defaults.command,
+            Some(Command::Config {
+                action: ConfigCommand::Show { defaults: true }
             })
         ));
         Ok(())
