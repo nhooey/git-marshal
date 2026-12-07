@@ -1,0 +1,10 @@
+{
+  "base_branch": "master",
+  "layers": [
+    {
+      "id": "layer-1",
+      "branch": "feat",
+      "source_ref": "feat"
+    }
+  ]
+}

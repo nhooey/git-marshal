@@ -1,7 +1,9 @@
 //! Command-line interface for `git-marshal`.
 
+use std::ffi::OsString;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::process::Command as ProcessCommand;
 
 use clap::builder::{OsStringValueParser, TypedValueParser as _};
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -260,6 +262,12 @@ enum Command {
         mode: Option<GuardModeArg>,
     },
 
+    /// Resolve a GitHub token and execute a child command with `GITHUB_TOKEN` injected.
+    Auth {
+        #[command(subcommand)]
+        action: AuthCommand,
+    },
+
     /// Inspect effective or shipped default configuration without reading credentials.
     Config {
         #[command(subcommand)]
@@ -277,6 +285,34 @@ enum Command {
         /// Optional commit SHA passed by git when amending or using `-c`/`-C`.
         sha: Option<String>,
     },
+}
+
+#[derive(Debug, Subcommand)]
+enum AuthCommand {
+    /// Resolve a GitHub token and run `<command>` with `GITHUB_TOKEN` in its child environment.
+    Exec {
+        /// Token scope (`standard` honors GH_TOKEN/GITHUB_TOKEN; `merge` requires SecretSpec elevation).
+        #[arg(long, value_enum, default_value_t = AuthScopeArg::Standard)]
+        scope: AuthScopeArg,
+
+        /// Human-readable reason passed to SecretSpec (overrides automatic command reason).
+        #[arg(long)]
+        reason: Option<String>,
+
+        /// Suppress the `auth:` transparency notice on stderr.
+        #[arg(long)]
+        quiet: bool,
+
+        /// Command and arguments to execute after `--`.
+        #[arg(last = true, required = true)]
+        command: Vec<OsString>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum AuthScopeArg {
+    Standard,
+    Merge,
 }
 
 #[derive(Debug, Subcommand)]
@@ -548,6 +584,14 @@ pub fn run() -> i32 {
             StackCommand::Status { plan, journal } => run_stack_status(&plan, &journal),
         },
         Command::Guard { mode } => run_guard(mode),
+        Command::Auth { action } => match action {
+            AuthCommand::Exec {
+                scope,
+                reason,
+                quiet,
+                command,
+            } => run_auth_exec(scope, reason.as_deref(), quiet, &command, &auth_flags),
+        },
         Command::Config { action } => match action {
             ConfigCommand::Show { defaults } => run_config_show(defaults, &auth_flags),
         },
@@ -1416,6 +1460,68 @@ fn run_guard(explicit_mode: Option<GuardModeArg>) -> i32 {
     0
 }
 
+fn run_auth_exec(
+    scope_arg: AuthScopeArg,
+    reason: Option<&str>,
+    quiet: bool,
+    command: &[OsString],
+    auth_flags: &AuthFlags,
+) -> i32 {
+    let Some((program, args)) = command.split_first() else {
+        eprintln!("auth exec requires a command after `--`");
+        return 2;
+    };
+
+    let scope = match scope_arg {
+        AuthScopeArg::Standard => AuthScope::Standard,
+        AuthScopeArg::Merge => AuthScope::Merge,
+    };
+
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let project_dir = LocalRepo::discover(&cwd)
+        .ok()
+        .and_then(|local| local.workdir().map(Path::to_path_buf))
+        .unwrap_or(cwd);
+
+    let effective_reason = reason
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map_or_else(
+            || format!("git-marshal auth exec {}", Path::new(program).display()),
+            str::to_owned,
+        );
+
+    let token =
+        match resolve_github_token(scope, auth_flags, &project_dir, &effective_reason, quiet) {
+            Ok(token) => token,
+            Err(err) => {
+                eprintln!("{err}");
+                return 1;
+            }
+        };
+
+    let mut child = ProcessCommand::new(program);
+    child.args(args).env("GITHUB_TOKEN", &token);
+    if scope == AuthScope::Merge {
+        child.env_remove("GH_TOKEN");
+    }
+
+    match child.status() {
+        Ok(status) => status.code().unwrap_or(1),
+        Err(err) => {
+            eprintln!(
+                "failed to execute `{}`: {err}",
+                Path::new(program).display()
+            );
+            if err.kind() == std::io::ErrorKind::NotFound {
+                127
+            } else {
+                1
+            }
+        }
+    }
+}
+
 fn run_config_show(defaults: bool, auth_flags: &AuthFlags) -> i32 {
     if defaults {
         print!("{SHIPPED_DEFAULTS_TOML}");
@@ -1720,6 +1826,46 @@ mod tests {
             Some(Command::Config {
                 action: ConfigCommand::Show { defaults: true }
             })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn auth_exec_cli_parses_scope_reason_quiet_and_child_command() -> Result<(), clap::Error> {
+        let parsed = Cli::try_parse_from([
+            "git-marshal",
+            "auth",
+            "exec",
+            "--scope",
+            "merge",
+            "--reason",
+            "land stack",
+            "--quiet",
+            "--",
+            "gh",
+            "api",
+            "--method",
+            "PUT",
+            "user",
+        ])?;
+        assert!(matches!(
+            parsed.command,
+            Some(Command::Auth {
+                action: AuthCommand::Exec {
+                    scope: AuthScopeArg::Merge,
+                    reason: Some(ref reason),
+                    quiet: true,
+                    ref command,
+                }
+            }) if reason == "land stack"
+                && command
+                    == &vec![
+                        OsString::from("gh"),
+                        OsString::from("api"),
+                        OsString::from("--method"),
+                        OsString::from("PUT"),
+                        OsString::from("user"),
+                    ]
         ));
         Ok(())
     }

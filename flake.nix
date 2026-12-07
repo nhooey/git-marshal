@@ -63,7 +63,11 @@
           commonArgs = {
             pname = "git-marshal-workspace";
             version = workspaceVersion;
-            src = craneLib.cleanCargoSource ./.;
+            src = lib.cleanSourceWith {
+              src = ./.;
+              filter =
+                path: type: (craneLib.filterCargoSources path type) || (lib.hasInfix "/tests/fixtures/" path);
+            };
             strictDeps = true;
           };
 
