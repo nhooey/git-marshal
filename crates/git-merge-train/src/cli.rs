@@ -1,5 +1,6 @@
 //! Command-line interface for `git-merge-train`.
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use clap::{Args, Parser, Subcommand};
@@ -19,9 +20,9 @@ use crate::test_runner::{
 
 #[derive(Debug, Clone, Default, Args)]
 struct SecretSpecArgs {
-    /// Path to a SecretSpec TOML file for GitHub token resolution.
+    /// Path to a SecretSpec TOML file for GitHub token resolution (pass "" to unset).
     #[arg(long, global = true)]
-    secretspec_file: Option<PathBuf>,
+    secretspec_file: Option<OsString>,
 
     /// SecretSpec profile to read when resolving GitHub tokens.
     #[arg(long, global = true)]
@@ -35,7 +36,7 @@ struct SecretSpecArgs {
 impl SecretSpecArgs {
     fn to_auth_flags(&self) -> AuthFlags {
         AuthFlags {
-            secretspec_file: self.secretspec_file.clone(),
+            secretspec_file: self.secretspec_file.as_ref().map(PathBuf::from),
             secretspec_profile: self.secretspec_profile.clone(),
             secretspec_secret: self.secretspec_secret.clone(),
         }
@@ -468,6 +469,24 @@ mod tests {
                 action: ConfigCommand::Show { defaults: true }
             })
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn secretspec_file_accepts_empty_string_to_unset() -> Result<(), clap::Error> {
+        let separate =
+            Cli::try_parse_from(["git-merge-train", "config", "show", "--secretspec-file", ""])?;
+        assert_eq!(
+            separate.auth.to_auth_flags().secretspec_file,
+            Some(PathBuf::new())
+        );
+
+        let attached =
+            Cli::try_parse_from(["git-merge-train", "--secretspec-file=", "config", "show"])?;
+        assert_eq!(
+            attached.auth.to_auth_flags().secretspec_file,
+            Some(PathBuf::new())
+        );
         Ok(())
     }
 }
