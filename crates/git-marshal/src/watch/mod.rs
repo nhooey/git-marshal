@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::time::Duration;
 
 use git_marshal_core::forge::{
     CheckConclusion, Forge, ForgeError, PullRequest, PullRequestState, RepoId,
@@ -164,6 +165,46 @@ pub const fn is_terminal_state(state: PullRequestState) -> bool {
     match state {
         PullRequestState::Merged | PullRequestState::Closed => true,
         PullRequestState::Open => false,
+    }
+}
+
+/// Bounded retry policy for transient poll errors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetryPolicy {
+    /// Maximum number of consecutive transient errors to retry before failing.
+    /// A value of `0` disables retries (fail on the first error).
+    pub max_consecutive_errors: usize,
+    /// Initial backoff delay in seconds before the first retry.
+    pub initial_backoff_secs: u64,
+    /// Upper bound in seconds on exponential backoff delays.
+    pub max_backoff_secs: u64,
+}
+
+impl Default for RetryPolicy {
+    fn default() -> Self {
+        Self {
+            max_consecutive_errors: 5,
+            initial_backoff_secs: 1,
+            max_backoff_secs: 30,
+        }
+    }
+}
+
+impl RetryPolicy {
+    /// Computes the bounded exponential backoff delay for the Nth consecutive
+    /// transient failure (1-indexed).
+    #[must_use]
+    pub fn backoff_delay(&self, consecutive_failures: usize) -> Duration {
+        if self.initial_backoff_secs == 0 || self.max_backoff_secs == 0 {
+            return Duration::ZERO;
+        }
+        let shift = u32::try_from(consecutive_failures.saturating_sub(1)).unwrap_or(u32::MAX);
+        let factor = 1u64.checked_shl(shift).unwrap_or(u64::MAX);
+        let secs = self
+            .initial_backoff_secs
+            .saturating_mul(factor)
+            .min(self.max_backoff_secs);
+        Duration::from_secs(secs)
     }
 }
 
@@ -368,19 +409,56 @@ pub fn format_targeted_event_line(
 ///   first poll (suppressing non-terminal baseline state while still emitting
 ///   already-terminal states) and exits cleanly at the end of the first poll
 ///   cycle that emits one or more events.
+/// - Retries transient poll errors with [`RetryPolicy::default`] bounded
+///   backoff, logging a concise warning to `stderr` for each retry, while
+///   failing fast on permanent errors or after repeated consecutive failures.
 ///
 /// # Errors
 ///
-/// Returns [`ForgeError`] on read failure.
+/// Returns [`ForgeError`] on permanent read failure or after exhausting
+/// consecutive transient retries.
 pub fn poll_pull_requests<F, E>(
     forge: &F,
     targets: &[WatchTarget],
     options: WatchOptions,
-    mut on_event: E,
+    on_event: E,
 ) -> Result<BTreeMap<WatchTarget, WatchSnapshot>, ForgeError>
 where
     F: Forge,
     E: FnMut(&WatchTarget, &WatchEvent),
+{
+    poll_pull_requests_with_hooks(
+        forge,
+        targets,
+        options,
+        RetryPolicy::default(),
+        on_event,
+        |warning| eprintln!("{warning}"),
+        std::thread::sleep,
+    )
+}
+
+/// Polls one or more pull requests with injectable retry policy, warning sink,
+/// and sleep hook for deterministic testing.
+///
+/// # Errors
+///
+/// Returns [`ForgeError`] on permanent read failure or after exceeding
+/// `retry_policy.max_consecutive_errors` consecutive transient failures.
+pub fn poll_pull_requests_with_hooks<F, E, W, S>(
+    forge: &F,
+    targets: &[WatchTarget],
+    options: WatchOptions,
+    retry_policy: RetryPolicy,
+    mut on_event: E,
+    mut on_warning: W,
+    mut sleep: S,
+) -> Result<BTreeMap<WatchTarget, WatchSnapshot>, ForgeError>
+where
+    F: Forge,
+    E: FnMut(&WatchTarget, &WatchEvent),
+    W: FnMut(&str),
+    S: FnMut(Duration),
 {
     if targets.is_empty() || options.max_polls == 0 {
         return Ok(BTreeMap::new());
@@ -393,18 +471,26 @@ where
         .cloned()
         .collect();
     let mut snapshots: BTreeMap<WatchTarget, WatchSnapshot> = BTreeMap::new();
+    let mut consecutive_errors: usize = 0;
 
     for poll_index in 0..options.max_polls {
         if poll_index > 0 && options.interval_secs > 0 {
-            std::thread::sleep(std::time::Duration::from_secs(options.interval_secs));
+            sleep(Duration::from_secs(options.interval_secs));
         }
 
         let mut emitted_any = false;
         let mut still_active = Vec::with_capacity(active.len());
 
         for target in active {
-            let next =
-                WatchSnapshot::from_pr(&forge.get_pull_request(&target.repo, target.number)?);
+            let pr = fetch_with_retry(
+                forge,
+                &target,
+                retry_policy,
+                &mut consecutive_errors,
+                &mut on_warning,
+                &mut sleep,
+            )?;
+            let next = WatchSnapshot::from_pr(&pr);
             let prev = snapshots.get(&target);
             let quiet = poll_index == 0 && (options.quiet_initial || options.exit_on_event);
             let events = diff_snapshots(prev, &next, quiet);
@@ -431,6 +517,63 @@ where
     }
 
     Ok(snapshots)
+}
+
+fn fetch_with_retry<F, W, S>(
+    forge: &F,
+    target: &WatchTarget,
+    retry_policy: RetryPolicy,
+    consecutive_errors: &mut usize,
+    on_warning: &mut W,
+    sleep: &mut S,
+) -> Result<PullRequest, ForgeError>
+where
+    F: Forge,
+    W: FnMut(&str),
+    S: FnMut(Duration),
+{
+    loop {
+        match forge.get_pull_request(&target.repo, target.number) {
+            Ok(pr) => {
+                *consecutive_errors = 0;
+                return Ok(pr);
+            }
+            Err(err) => {
+                if !err.is_transient() {
+                    return Err(err);
+                }
+                *consecutive_errors += 1;
+                if *consecutive_errors > retry_policy.max_consecutive_errors {
+                    return Err(err);
+                }
+                let delay = retry_policy.backoff_delay(*consecutive_errors);
+                let warning = format_transient_error_warning(
+                    target,
+                    *consecutive_errors,
+                    retry_policy.max_consecutive_errors,
+                    delay,
+                    &err,
+                );
+                on_warning(&warning);
+                if !delay.is_zero() {
+                    sleep(delay);
+                }
+            }
+        }
+    }
+}
+
+fn format_transient_error_warning(
+    target: &WatchTarget,
+    attempt: usize,
+    max_retries: usize,
+    delay: Duration,
+    err: &ForgeError,
+) -> String {
+    format!(
+        "warning: transient poll error for {target} (retry {attempt}/{max_retries} in {}s): {err}",
+        delay.as_secs()
+    )
 }
 
 /// Polls `forge` up to `max_polls` times for a single pull request, emitting
@@ -1086,6 +1229,339 @@ mod tests {
             );
         }
 
+        Ok(())
+    }
+
+    struct FaultyForge {
+        outcomes: RefCell<VecDeque<Result<PullRequest, ForgeError>>>,
+        calls: RefCell<usize>,
+    }
+
+    impl FaultyForge {
+        fn new(outcomes: Vec<Result<PullRequest, ForgeError>>) -> Self {
+            Self {
+                outcomes: RefCell::new(VecDeque::from(outcomes)),
+                calls: RefCell::new(0),
+            }
+        }
+
+        fn call_count(&self) -> usize {
+            *self.calls.borrow()
+        }
+    }
+
+    impl Forge for FaultyForge {
+        fn get_pull_request(
+            &self,
+            repo: &RepoId,
+            number: PrNumber,
+        ) -> Result<PullRequest, ForgeError> {
+            *self.calls.borrow_mut() += 1;
+            self.outcomes.borrow_mut().pop_front().unwrap_or_else(|| {
+                Err(ForgeError::NotFound {
+                    repo: repo.clone(),
+                    number,
+                })
+            })
+        }
+
+        fn list_open_pull_requests(&self, _repo: &RepoId) -> Result<Vec<PullRequest>, ForgeError> {
+            Ok(Vec::new())
+        }
+
+        fn create_pull_request(
+            &mut self,
+            _repo: &RepoId,
+            _request: &CreatePullRequest,
+        ) -> Result<PullRequest, ForgeError> {
+            Err(ForgeError::Api("unused in watch tests".to_owned()))
+        }
+
+        fn update_pull_request(
+            &mut self,
+            _repo: &RepoId,
+            _number: PrNumber,
+            _update: &UpdatePullRequest,
+        ) -> Result<PullRequest, ForgeError> {
+            Err(ForgeError::Api("unused in watch tests".to_owned()))
+        }
+
+        fn add_comment(
+            &mut self,
+            _repo: &RepoId,
+            _number: PrNumber,
+            _body: &str,
+        ) -> Result<IssueComment, ForgeError> {
+            Err(ForgeError::Api("unused in watch tests".to_owned()))
+        }
+    }
+
+    #[test]
+    fn retry_policy_backoff_delay_is_exponential_and_bounded() {
+        let policy = RetryPolicy {
+            max_consecutive_errors: 5,
+            initial_backoff_secs: 2,
+            max_backoff_secs: 10,
+        };
+        assert_eq!(policy.backoff_delay(1), Duration::from_secs(2));
+        assert_eq!(policy.backoff_delay(2), Duration::from_secs(4));
+        assert_eq!(policy.backoff_delay(3), Duration::from_secs(8));
+        assert_eq!(policy.backoff_delay(4), Duration::from_secs(10));
+        assert_eq!(policy.backoff_delay(100), Duration::from_secs(10));
+
+        let zero = RetryPolicy {
+            max_consecutive_errors: 3,
+            initial_backoff_secs: 0,
+            max_backoff_secs: 10,
+        };
+        assert_eq!(zero.backoff_delay(1), Duration::ZERO);
+    }
+
+    #[test]
+    fn poll_recovers_from_transient_graphql_error_with_warning_and_backoff() -> TestResult {
+        let target = parse_watch_target("octocat/alpha#12", None)?;
+        let forge = FaultyForge::new(vec![
+            Ok(make_pr(
+                &target,
+                PullRequestState::Open,
+                CheckConclusion::Pending,
+            )),
+            Err(ForgeError::GraphQl(
+                "A query attribute must be specified and must be a string.".to_owned(),
+            )),
+            Err(ForgeError::Api("HTTP 502: Bad Gateway".to_owned())),
+            Ok(make_pr(
+                &target,
+                PullRequestState::Merged,
+                CheckConclusion::Success,
+            )),
+        ]);
+
+        let mut events = Vec::new();
+        let mut warnings = Vec::new();
+        let mut sleeps = Vec::new();
+
+        let snapshots = poll_pull_requests_with_hooks(
+            &forge,
+            std::slice::from_ref(&target),
+            WatchOptions {
+                quiet_initial: true,
+                exit_on_event: false,
+                max_polls: 5,
+                interval_secs: 30,
+            },
+            RetryPolicy {
+                max_consecutive_errors: 3,
+                initial_backoff_secs: 1,
+                max_backoff_secs: 10,
+            },
+            |_target, event| events.push(event.clone()),
+            |warning| warnings.push(warning.to_owned()),
+            |delay| sleeps.push(delay),
+        )?;
+
+        assert_eq!(forge.call_count(), 4);
+        assert_eq!(
+            snapshots.get(&target).map(|snapshot| snapshot.state),
+            Some(PullRequestState::Merged)
+        );
+        assert_eq!(
+            events,
+            vec![
+                WatchEvent::StateChanged {
+                    state: PullRequestState::Merged,
+                    is_draft: false,
+                },
+                WatchEvent::CheckChanged {
+                    name: "crate-tests".to_owned(),
+                    conclusion: CheckConclusion::Success,
+                },
+            ]
+        );
+        // 30s between poll 0 and poll 1, then 1s and 2s exponential backoff retries.
+        assert_eq!(
+            sleeps,
+            vec![
+                Duration::from_secs(30),
+                Duration::from_secs(1),
+                Duration::from_secs(2),
+            ]
+        );
+        assert_eq!(warnings.len(), 2);
+        assert!(warnings[0].contains("octocat/alpha#12"));
+        assert!(warnings[0].contains("retry 1/3 in 1s"));
+        assert!(warnings[0].contains("A query attribute must be specified and must be a string."));
+        assert!(warnings[1].contains("retry 2/3 in 2s"));
+        assert!(warnings[1].contains("HTTP 502: Bad Gateway"));
+        Ok(())
+    }
+
+    #[test]
+    fn poll_resets_consecutive_error_count_after_success() -> TestResult {
+        let target = parse_watch_target("octocat/alpha#15", None)?;
+        let forge = FaultyForge::new(vec![
+            Err(ForgeError::GraphQl(
+                "A query attribute must be specified and must be a string.".to_owned(),
+            )),
+            Ok(make_pr(
+                &target,
+                PullRequestState::Open,
+                CheckConclusion::Pending,
+            )),
+            Err(ForgeError::GraphQl(
+                "Something went wrong while executing your query.".to_owned(),
+            )),
+            Ok(make_pr(
+                &target,
+                PullRequestState::Merged,
+                CheckConclusion::Success,
+            )),
+        ]);
+
+        let mut events = Vec::new();
+        let mut warnings = Vec::new();
+        let mut sleeps = Vec::new();
+
+        let snapshots = poll_pull_requests_with_hooks(
+            &forge,
+            std::slice::from_ref(&target),
+            WatchOptions {
+                quiet_initial: true,
+                exit_on_event: true,
+                max_polls: 5,
+                interval_secs: 0,
+            },
+            RetryPolicy {
+                max_consecutive_errors: 1,
+                initial_backoff_secs: 2,
+                max_backoff_secs: 10,
+            },
+            |_target, event| events.push(event.clone()),
+            |warning| warnings.push(warning.to_owned()),
+            |delay| sleeps.push(delay),
+        )?;
+
+        assert_eq!(forge.call_count(), 4);
+        assert_eq!(
+            snapshots.get(&target).map(|snapshot| snapshot.state),
+            Some(PullRequestState::Merged)
+        );
+        // Initial poll was quiet even after retrying, so only the subsequent merge emits.
+        assert_eq!(
+            events,
+            vec![
+                WatchEvent::StateChanged {
+                    state: PullRequestState::Merged,
+                    is_draft: false,
+                },
+                WatchEvent::CheckChanged {
+                    name: "crate-tests".to_owned(),
+                    conclusion: CheckConclusion::Success,
+                },
+            ]
+        );
+        // Both retries used initial backoff (2s) because the counter reset after poll 0 succeeded.
+        assert_eq!(sleeps, vec![Duration::from_secs(2), Duration::from_secs(2)]);
+        assert_eq!(warnings.len(), 2);
+        assert!(warnings[0].contains("retry 1/1 in 2s"));
+        assert!(warnings[1].contains("retry 1/1 in 2s"));
+        Ok(())
+    }
+
+    #[test]
+    fn poll_fails_after_exceeding_max_consecutive_transient_errors() -> TestResult {
+        let target = parse_watch_target("octocat/alpha#18", None)?;
+        let forge = FaultyForge::new(vec![
+            Err(ForgeError::GraphQl(
+                "A query attribute must be specified and must be a string.".to_owned(),
+            )),
+            Err(ForgeError::GraphQl(
+                "A query attribute must be specified and must be a string.".to_owned(),
+            )),
+            Err(ForgeError::GraphQl(
+                "A query attribute must be specified and must be a string.".to_owned(),
+            )),
+            Err(ForgeError::GraphQl(
+                "A query attribute must be specified and must be a string.".to_owned(),
+            )),
+        ]);
+
+        let mut warnings = Vec::new();
+        let mut sleeps = Vec::new();
+
+        let result = poll_pull_requests_with_hooks(
+            &forge,
+            std::slice::from_ref(&target),
+            WatchOptions {
+                quiet_initial: true,
+                exit_on_event: false,
+                max_polls: 5,
+                interval_secs: 0,
+            },
+            RetryPolicy {
+                max_consecutive_errors: 3,
+                initial_backoff_secs: 1,
+                max_backoff_secs: 3,
+            },
+            |_target, _event| {},
+            |warning| warnings.push(warning.to_owned()),
+            |delay| sleeps.push(delay),
+        );
+
+        assert!(matches!(result, Err(ForgeError::GraphQl(_))));
+        // 1 initial attempt + 3 retries = 4 total calls.
+        assert_eq!(forge.call_count(), 4);
+        assert_eq!(warnings.len(), 3);
+        assert_eq!(
+            sleeps,
+            vec![
+                Duration::from_secs(1),
+                Duration::from_secs(2),
+                Duration::from_secs(3),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn poll_fails_fast_on_permanent_auth_and_not_found_errors() -> TestResult {
+        let target = parse_watch_target("octocat/alpha#21", None)?;
+        let permanent_errors = [
+            ForgeError::Auth("HTTP 401: Bad credentials".to_owned()),
+            ForgeError::NotFound {
+                repo: target.repo.clone(),
+                number: target.number,
+            },
+            ForgeError::GraphQl(
+                "Could not resolve to a PullRequest with the number of 21.".to_owned(),
+            ),
+        ];
+
+        for err in permanent_errors {
+            let forge = FaultyForge::new(vec![Err(err)]);
+            let mut warnings = Vec::new();
+            let mut sleeps = Vec::new();
+
+            let result = poll_pull_requests_with_hooks(
+                &forge,
+                std::slice::from_ref(&target),
+                WatchOptions {
+                    quiet_initial: true,
+                    exit_on_event: false,
+                    max_polls: 5,
+                    interval_secs: 0,
+                },
+                RetryPolicy::default(),
+                |_target, _event| {},
+                |warning| warnings.push(warning.to_owned()),
+                |delay| sleeps.push(delay),
+            );
+
+            assert!(result.is_err());
+            assert_eq!(forge.call_count(), 1);
+            assert!(warnings.is_empty());
+            assert!(sleeps.is_empty());
+        }
         Ok(())
     }
 }

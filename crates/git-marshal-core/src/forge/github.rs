@@ -5,6 +5,7 @@ use graphql_client::{QueryBody, Response as GraphQlResponse};
 use jiff::Timestamp;
 use octocrab::Octocrab;
 use octocrab::params::pulls::State as OctocrabUpdateState;
+use octocrab::service::middleware::retry::RetryConfig;
 use serde::{Deserialize, Serialize};
 use tokio::runtime::{Builder as RuntimeBuilder, Runtime};
 
@@ -147,10 +148,16 @@ impl GitHubForge {
             .map_err(|err| ForgeError::Api(err.to_string()))?;
         let client = {
             let _guard = runtime.enter();
+            // Disable octocrab's built-in retry middleware (`RetryConfig::Simple(3)`):
+            // in octocrab 0.44, `OctoBody::clone` shares a single `Arc<RwLock<BoxBody>>`
+            // without rewinding, so retrying a `POST /graphql` after a stale keep-alive
+            // connection or 5xx replays an empty body and causes GitHub to return
+            // `A query attribute must be specified and must be a string.`.
             Octocrab::builder()
                 .personal_token(token.into())
+                .add_retry_config(RetryConfig::None)
                 .build()
-                .map_err(|err| ForgeError::Api(err.to_string()))?
+                .map_err(map_octocrab_error)?
         };
         Ok(Self { client, runtime })
     }
@@ -163,7 +170,7 @@ impl GitHubForge {
         let response: GraphQlResponse<D> = self
             .runtime
             .block_on(self.client.graphql(body))
-            .map_err(|err| ForgeError::Api(err.to_string()))?;
+            .map_err(map_octocrab_error)?;
 
         if let Some(errors) = response.errors
             && !errors.is_empty()
@@ -246,7 +253,7 @@ impl Forge for GitHubForge {
                     .draft(request.is_draft)
                     .send(),
             )
-            .map_err(|err| ForgeError::Api(err.to_string()))?;
+            .map_err(map_octocrab_error)?;
 
         let number = PrNumber::new(created.number)
             .map_err(|err| ForgeError::InvalidResponse(err.to_string()))?;
@@ -281,7 +288,7 @@ impl Forge for GitHubForge {
 
         self.runtime
             .block_on(builder.send())
-            .map_err(|err| ForgeError::Api(err.to_string()))?;
+            .map_err(map_octocrab_error)?;
 
         self.get_pull_request(repo, number)
     }
@@ -299,7 +306,7 @@ impl Forge for GitHubForge {
                     .issues(&repo.owner, &repo.name)
                     .create_comment(number.get(), body),
             )
-            .map_err(|err| ForgeError::Api(err.to_string()))?;
+            .map_err(map_octocrab_error)?;
 
         let created_at = created
             .created_at
@@ -314,6 +321,19 @@ impl Forge for GitHubForge {
             created_at,
         })
     }
+}
+
+fn map_octocrab_error(err: octocrab::Error) -> ForgeError {
+    if let octocrab::Error::GitHub { source, .. } = err {
+        let status = source.status_code.as_u16();
+        let lower = source.message.to_ascii_lowercase();
+        let is_rate_limit = lower.contains("rate limit") || lower.contains("abuse");
+        if status == 401 || (status == 403 && !is_rate_limit) {
+            return ForgeError::Auth(format!("HTTP {status}: {source}"));
+        }
+        return ForgeError::Api(format!("HTTP {status}: {source}"));
+    }
+    ForgeError::Api(err.to_string())
 }
 
 #[derive(Debug, Serialize)]
