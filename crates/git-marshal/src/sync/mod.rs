@@ -19,7 +19,8 @@ use crate::sync::plan::{
 };
 use crate::sync::policy::{
     MultiCommitVerdict, RangeCommit, SingleCommitPolicy, TrailerPolicy, format_hard_wrap_error,
-    hard_wrap_problems, kept_trailers, lead_commit, multi_commit_verdict, range_problems,
+    hard_wrap_problems, kept_trailers, lead_commit, multi_commit_verdict,
+    range_problems_with_options,
 };
 
 /// How the pull request attribution footer line is chosen.
@@ -43,6 +44,7 @@ pub struct RenderOptions {
     pub trailers: TrailerPolicy,
     pub attribution: AttributionPolicy,
     pub verbatim: bool,
+    pub allow_merge_commits: bool,
 }
 
 /// Result of checking an open pull request against its commit range.
@@ -131,7 +133,7 @@ pub fn render_commits(
         return Err(SyncError::EmptyRange);
     }
 
-    let problems = range_problems(commits);
+    let problems = range_problems_with_options(commits, render_opts.allow_merge_commits);
     if !problems.is_empty() {
         return Err(SyncError::InvalidRange(problems.join("\n")));
     }
@@ -243,7 +245,32 @@ pub fn check_pull_request<F: Forge>(
         body: pr.body.clone(),
     };
 
-    if is_in_sync(&live, &rendered) {
+    // When `check` runs with default `InheritFromCommits` (neither `--footer`
+    // nor `--no-footer` was explicitly requested) against a PR whose live body
+    // carries a `pr-body` marker with no attribution line (created with
+    // `--no-footer`), honor the marker's no-footer attribution mode so
+    // non-Claude / no-footer PRs do not emit false body-drift warnings.
+    let effective_rendered = if request.render_opts.attribution
+        == AttributionPolicy::InheritFromCommits
+        && footer::parse(&live.body).is_some_and(|marker| marker.attribution.is_none())
+    {
+        let no_footer_opts = RenderOptions {
+            attribution: AttributionPolicy::None,
+            ..request.render_opts.clone()
+        };
+        render_commits(
+            request.commits,
+            request.repo,
+            request.base_ref,
+            &no_footer_opts,
+            request.single_commit_policy,
+        )?
+        .0
+    } else {
+        rendered
+    };
+
+    if is_in_sync(&live, &effective_rendered) {
         return Ok((
             CheckOutcome::InSync {
                 pr_number: pr.number,
@@ -253,10 +280,10 @@ pub fn check_pull_request<F: Forge>(
         ));
     }
 
-    let status = classify_live_body(&live.body, request.commits, &rendered.body);
+    let status = classify_live_body(&live.body, request.commits, &effective_rendered.body);
     let label = format!("{} {}", request.repo, pr.number);
     let save_cmd = save_command(request.repo, pr.number);
-    let report = format_drift_report(&label, &live, &rendered, status, &save_cmd);
+    let report = format_drift_report(&label, &live, &effective_rendered, status, &save_cmd);
 
     Ok((
         CheckOutcome::Drifted {
@@ -815,6 +842,199 @@ mod tests {
         assert!(err.to_string().contains("body line 1 -> 2"));
         assert!(forge.list_open_pull_requests(&repo)?.is_empty());
 
+        Ok(())
+    }
+
+    #[test]
+    fn check_respects_no_footer_marker_and_non_claude_attribution()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let repo = RepoId::parse("nhooey/git-marshal")?;
+        let policy = SingleCommitPolicy::default();
+        let commits = vec![commit_with_trailers(
+            "abcdef1234567",
+            "Add Antigravity change",
+            "Explain the change cleanly.",
+            vec![("Assisted-by", "antigravity:gemini-4-neon")],
+        )];
+
+        // 1. PR synced with default InheritFromCommits carries Antigravity footer
+        //    and passes `check` without drift.
+        let mut forge = FakeForge::new();
+        let default_opts = RenderOptions::default();
+        let (created_attr, _) = sync_pull_request(
+            &mut forge,
+            &SyncRequest {
+                repo: &repo,
+                head_ref: "ag-branch",
+                base_ref: "master",
+                explicit_pr: None,
+                commits: &commits,
+                render_opts: &default_opts,
+                single_commit_policy: &policy,
+                draft: false,
+                saved_backup_path: None,
+                saved_backup_text: None,
+                force: false,
+            },
+        )?;
+        let SyncOutcome::Created {
+            pr_number: attr_pr, ..
+        } = created_attr
+        else {
+            return Err(format!("expected Created, got {created_attr:?}").into());
+        };
+        let (checked_attr, _) = check_pull_request(
+            &forge,
+            &CheckRequest {
+                repo: &repo,
+                head_ref: "ag-branch",
+                base_ref: "master",
+                explicit_pr: Some(attr_pr),
+                commits: &commits,
+                render_opts: &default_opts,
+                single_commit_policy: &policy,
+            },
+        )?;
+        assert!(matches!(checked_attr, CheckOutcome::InSync { .. }));
+
+        // 2. PR synced with `--no-footer` passes `check` both with `--no-footer`
+        //    AND with default `InheritFromCommits` (respecting the marker's
+        //    no-footer attribution mode).
+        let no_footer_opts = RenderOptions {
+            attribution: AttributionPolicy::None,
+            ..RenderOptions::default()
+        };
+        let (created_nf, _) = sync_pull_request(
+            &mut forge,
+            &SyncRequest {
+                repo: &repo,
+                head_ref: "nf-branch",
+                base_ref: "master",
+                explicit_pr: None,
+                commits: &commits,
+                render_opts: &no_footer_opts,
+                single_commit_policy: &policy,
+                draft: false,
+                saved_backup_path: None,
+                saved_backup_text: None,
+                force: false,
+            },
+        )?;
+        let SyncOutcome::Created {
+            pr_number: nf_pr, ..
+        } = created_nf
+        else {
+            return Err(format!("expected Created, got {created_nf:?}").into());
+        };
+        let (checked_nf_explicit, _) = check_pull_request(
+            &forge,
+            &CheckRequest {
+                repo: &repo,
+                head_ref: "nf-branch",
+                base_ref: "master",
+                explicit_pr: Some(nf_pr),
+                commits: &commits,
+                render_opts: &no_footer_opts,
+                single_commit_policy: &policy,
+            },
+        )?;
+        assert!(matches!(checked_nf_explicit, CheckOutcome::InSync { .. }));
+
+        let (checked_nf_default, _) = check_pull_request(
+            &forge,
+            &CheckRequest {
+                repo: &repo,
+                head_ref: "nf-branch",
+                base_ref: "master",
+                explicit_pr: Some(nf_pr),
+                commits: &commits,
+                render_opts: &default_opts,
+                single_commit_policy: &policy,
+            },
+        )?;
+        assert!(matches!(checked_nf_default, CheckOutcome::InSync { .. }));
+
+        // 3. Explicit `--footer` still detects drift when live PR omitted it.
+        let custom_opts = RenderOptions {
+            attribution: AttributionPolicy::Custom("Explicit footer".to_owned()),
+            ..RenderOptions::default()
+        };
+        let (checked_custom, _) = check_pull_request(
+            &forge,
+            &CheckRequest {
+                repo: &repo,
+                head_ref: "nf-branch",
+                base_ref: "master",
+                explicit_pr: Some(nf_pr),
+                commits: &commits,
+                render_opts: &custom_opts,
+                single_commit_policy: &policy,
+            },
+        )?;
+        assert!(matches!(checked_custom, CheckOutcome::Drifted { .. }));
+        Ok(())
+    }
+
+    #[test]
+    fn render_and_sync_allow_unrelated_history_subtree_imports_and_explicit_merge_opt_in()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let repo = RepoId::parse("nhooey/git-marshal")?;
+        let policy = SingleCommitPolicy::default();
+
+        let imported_root = RangeCommit {
+            parents: Vec::new(),
+            ..one_commit("1000000", "Initial upstream commit", "Upstream history.")
+        };
+        let subtree_merge = RangeCommit {
+            parents: vec!["0000000".to_owned(), "1000000".to_owned()],
+            ..commit_with_trailers(
+                "2000000",
+                "Import external subtree",
+                "Merge external repository with unrelated histories.",
+                vec![("Multi-commit", "subtree-import")],
+            )
+        };
+        let subtree_range = vec![imported_root, subtree_merge];
+
+        let mut forge = FakeForge::new();
+        let (created, _) = sync_pull_request(
+            &mut forge,
+            &SyncRequest {
+                repo: &repo,
+                head_ref: "subtree-import",
+                base_ref: "master",
+                explicit_pr: None,
+                commits: &subtree_range,
+                render_opts: &RenderOptions::default(),
+                single_commit_policy: &policy,
+                draft: false,
+                saved_backup_path: None,
+                saved_backup_text: None,
+                force: false,
+            },
+        )?;
+        assert!(matches!(created, SyncOutcome::Created { .. }));
+
+        // Ordinary merge commit is rejected by default, allowed with allow_merge_commits.
+        let ordinary_merge = vec![RangeCommit {
+            parents: vec!["aaaaaaa".to_owned(), "bbbbbbb".to_owned()],
+            ..one_commit("ccccccc", "Merge main into feature", "Keep merge commit.")
+        }];
+        assert!(matches!(
+            render_commits(
+                &ordinary_merge,
+                &repo,
+                "master",
+                &RenderOptions::default(),
+                &policy
+            ),
+            Err(SyncError::InvalidRange(_))
+        ));
+        let opt_in = RenderOptions {
+            allow_merge_commits: true,
+            ..RenderOptions::default()
+        };
+        assert!(render_commits(&ordinary_merge, &repo, "master", &opt_in, &policy).is_ok());
         Ok(())
     }
 }

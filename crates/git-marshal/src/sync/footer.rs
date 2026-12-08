@@ -15,6 +15,8 @@ pub struct ParsedMarker {
     pub head_sha: String,
     /// Hex-encoded SHA-256 digest of `above` at generation time.
     pub digest: String,
+    /// Trimmed non-empty attribution text below the marker line, if any.
+    pub attribution: Option<String>,
 }
 
 /// Whether a live pull request body has been modified since generation.
@@ -70,16 +72,21 @@ pub fn parse(body: &str) -> Option<ParsedMarker> {
             .split_inclusive('\n')
             .fold((0usize, None), |(offset, found), raw_line| {
                 let line = raw_line.strip_suffix('\n').unwrap_or(raw_line);
+                let end = offset + raw_line.len();
                 let next_found = parse_marker_line(line)
-                    .map(|(head_sha, digest)| (offset, head_sha, digest))
+                    .map(|(head_sha, digest)| (offset, end, head_sha, digest))
                     .or(found);
-                (offset + raw_line.len(), next_found)
+                (end, next_found)
             });
 
-    last_found.map(|(start, head_sha, digest)| ParsedMarker {
-        above: normalized[..start].trim_end().to_owned(),
-        head_sha,
-        digest,
+    last_found.map(|(start, end, head_sha, digest)| {
+        let attribution = normalized[end..].trim().to_owned();
+        ParsedMarker {
+            above: normalized[..start].trim_end().to_owned(),
+            head_sha,
+            digest,
+            attribution: (!attribution.is_empty()).then_some(attribution),
+        }
     })
 }
 
@@ -130,6 +137,18 @@ mod tests {
             assert_eq!(marker.above, "Explain why this change exists.");
             assert_eq!(marker.head_sha, "abcdef1234");
             assert_eq!(marker.digest, sha256_hex("Explain why this change exists."));
+            assert_eq!(
+                marker.attribution.as_deref(),
+                Some("Assisted by antigravity:gemini-4-carbon")
+            );
+        }
+
+        let no_footer_body = assemble("Explain why this change exists.", "abcdef1234", None);
+        assert_eq!(edit_status(&no_footer_body), EditStatus::Untouched);
+        let parsed_no_footer = parse(&no_footer_body);
+        assert!(parsed_no_footer.is_some());
+        if let Some(marker) = parsed_no_footer {
+            assert_eq!(marker.attribution, None);
         }
     }
 

@@ -437,6 +437,10 @@ struct CommonSyncArgs {
     #[arg(long)]
     verbatim: bool,
 
+    /// Allow merge commits in the pull request range (unrelated-history subtree imports are allowed automatically when paired with an allowed `Multi-commit:` trailer).
+    #[arg(long)]
+    allow_merge_commits: bool,
+
     /// Suppress non-error output.
     #[arg(long)]
     quiet: bool,
@@ -1645,6 +1649,7 @@ fn build_render_options(args: &CommonSyncArgs) -> RenderOptions {
         trailers,
         attribution,
         verbatim: args.verbatim,
+        allow_merge_commits: args.allow_merge_commits,
     }
 }
 

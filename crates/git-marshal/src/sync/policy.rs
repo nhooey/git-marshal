@@ -52,6 +52,7 @@ impl Default for SingleCommitPolicy {
             allowed_reasons: vec![
                 "refactor-split".to_owned(),
                 "vendored-import".to_owned(),
+                "subtree-import".to_owned(),
                 "run-snapshot".to_owned(),
             ],
         }
@@ -207,10 +208,58 @@ pub fn kept_trailers(commits: &[RangeCommit], policy: TrailerPolicy) -> Vec<Stri
     }
 }
 
+/// Returns `true` when `commit` is a merge commit (`parents.len() > 1`) whose
+/// secondary parent history reaches an unrelated root commit (`parents.is_empty()`)
+/// within `commits`, as produced by `git merge --allow-unrelated-histories`
+/// subtree imports.
+#[must_use]
+pub fn is_unrelated_history_merge(commit: &RangeCommit, commits: &[RangeCommit]) -> bool {
+    if commit.parents.len() <= 1 {
+        return false;
+    }
+
+    let by_sha: BTreeMap<&str, &[String]> = commits
+        .iter()
+        .map(|entry| (entry.sha.as_str(), entry.parents.as_slice()))
+        .collect();
+
+    let mut visited = BTreeSet::new();
+    let mut stack: Vec<&str> = commit.parents[1..].iter().map(String::as_str).collect();
+
+    while let Some(sha) = stack.pop() {
+        if !visited.insert(sha) {
+            continue;
+        }
+        if let Some(parents) = by_sha.get(sha) {
+            if parents.is_empty() {
+                return true;
+            }
+            stack.extend(parents.iter().map(String::as_str));
+        }
+    }
+
+    false
+}
+
 /// Validates a commit range for `fixup!`, `squash!`, `amend!`, and merge
 /// commits, which cannot form a clean pull request range.
+///
+/// Unrelated-history subtree-import merges (`git merge --allow-unrelated-histories`)
+/// are detected and permitted here so they can be governed by
+/// [`SingleCommitPolicy`] (`Multi-commit: vendored-import` or `subtree-import`).
 #[must_use]
 pub fn range_problems(commits: &[RangeCommit]) -> Vec<String> {
+    range_problems_with_options(commits, false)
+}
+
+/// Validates a commit range for `fixup!`, `squash!`, `amend!`, and (unless
+/// `allow_merge_commits` is `true` or the commit is an unrelated-history
+/// subtree-import merge) merge commits.
+#[must_use]
+pub fn range_problems_with_options(
+    commits: &[RangeCommit],
+    allow_merge_commits: bool,
+) -> Vec<String> {
     let fixups = commits.iter().filter_map(|commit| {
         ["fixup", "squash", "amend"]
             .into_iter()
@@ -225,10 +274,14 @@ pub fn range_problems(commits: &[RangeCommit]) -> Vec<String> {
 
     let merges = commits
         .iter()
-        .filter(|commit| commit.parents.len() > 1)
+        .filter(|commit| {
+            commit.parents.len() > 1
+                && !allow_merge_commits
+                && !is_unrelated_history_merge(commit, commits)
+        })
         .map(|commit| {
             format!(
-                "{} is a merge commit: rebase the branch instead",
+                "{} is a merge commit: rebase the branch instead (or pass --allow-merge-commits)",
                 short_sha(&commit.sha)
             )
         });
@@ -398,5 +451,50 @@ mod tests {
         assert_eq!(problems.len(), 2);
         assert!(problems[0].contains("fixup!"));
         assert!(problems[1].contains("merge commit"));
+    }
+
+    #[test]
+    fn allows_unrelated_history_subtree_merge_and_explicit_merge_opt_in() {
+        let imported_root = RangeCommit {
+            parents: Vec::new(),
+            ..sample_commit("1000000", "Imported repo root", vec![])
+        };
+        let imported_tip = RangeCommit {
+            parents: vec!["1000000".to_owned()],
+            ..sample_commit("2000000", "Imported repo tip", vec![])
+        };
+        let subtree_merge = RangeCommit {
+            parents: vec!["0000000".to_owned(), "2000000".to_owned()],
+            ..sample_commit(
+                "3000000",
+                "Import subtree with unrelated history",
+                vec![("Multi-commit", "subtree-import")],
+            )
+        };
+        let subtree_range = vec![imported_root, imported_tip, subtree_merge.clone()];
+        assert!(is_unrelated_history_merge(&subtree_merge, &subtree_range));
+        assert!(range_problems(&subtree_range).is_empty());
+
+        let policy = SingleCommitPolicy::default();
+        assert_eq!(
+            multi_commit_verdict(&subtree_range, &policy, "master"),
+            MultiCommitVerdict::Ok
+        );
+
+        let ordinary_merge = RangeCommit {
+            parents: vec!["aaaaaaa".to_owned(), "bbbbbbb".to_owned()],
+            ..sample_commit("ccccccc", "Merge branch 'main'", vec![])
+        };
+        assert!(!is_unrelated_history_merge(
+            &ordinary_merge,
+            std::slice::from_ref(&ordinary_merge)
+        ));
+        assert_eq!(
+            range_problems(std::slice::from_ref(&ordinary_merge)).len(),
+            1
+        );
+        assert!(
+            range_problems_with_options(std::slice::from_ref(&ordinary_merge), true).is_empty()
+        );
     }
 }
