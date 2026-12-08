@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use git_marshal_core::forge::auth::{
     AuthError, AuthFlags, AuthInputs, AuthPlan, AuthScope, AuthSource, collect_auth_inputs,
@@ -13,7 +13,7 @@ use jiff::Timestamp;
 use thiserror::Error;
 
 use crate::journal::{TrainJournal, TrainJournalEvent, TrainJournalState};
-use crate::plan::model::{MergePlan, PrOutcome, PrRef, UnitKind};
+use crate::plan::model::{MergePlan, PrOutcome, PrRef, PrState, UnitKind};
 
 /// How a unit is merged on GitHub.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,6 +79,8 @@ pub struct ExecutionSummary {
 pub enum ExecutorError {
     #[error("secretspec.toml not found in `{0}`; required for non-dry-run merge execution")]
     MissingSecretSpec(String),
+    #[error("pull request {pull_request} is {state:?}, expected Open")]
+    PullRequestNotOpen { pull_request: PrRef, state: PrState },
     #[error("head SHA mismatch for {pull_request}: expected {expected}, live is {actual}")]
     HeadShaMismatch {
         pull_request: PrRef,
@@ -98,6 +100,16 @@ pub enum ExecutorError {
 /// Effect trait isolating GitHub merge calls, `secretspec` elevation, and git
 /// post-merge sync from the pure execution state machine.
 pub trait MergeExecutorEdge {
+    /// Reads the live lifecycle state (`Open`, `Merged`, or `Closed`) of `pr`
+    /// before submitting a merge.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecutorError`] on API failure.
+    fn live_pr_state(&self, _pr: &PrRef) -> Result<PrState, ExecutorError> {
+        Ok(PrState::Open)
+    }
+
     /// Reads the live head SHA of `pr` before submitting a merge.
     ///
     /// # Errors
@@ -421,49 +433,71 @@ pub fn execute_merge_train<E: MergeExecutorEdge>(
                     }
                 }
             }
-            StepAction::VerifyAndMerge => {
-                let actual_sha = edge.live_head_sha(&step.pull_request)?;
-                if actual_sha != step.expected_head_sha {
-                    return Err(ExecutorError::HeadShaMismatch {
-                        pull_request: step.pull_request.clone(),
-                        expected: step.expected_head_sha.clone(),
-                        actual: actual_sha,
-                    });
+            StepAction::VerifyAndMerge => match edge.live_pr_state(&step.pull_request)? {
+                PrState::Merged => {
+                    journal
+                        .append(&TrainJournalEvent::MergeCompleted {
+                            pull_request: step.pull_request.clone(),
+                            merge_uuid: "already-merged".to_owned(),
+                            merged: true,
+                            detail: Some("already merged on GitHub".to_owned()),
+                            recorded_at: now,
+                        })
+                        .map_err(|err| ExecutorError::Journal(err.to_string()))?;
+                    let next_skipped = skipped
+                        .into_iter()
+                        .chain(std::iter::once(step.pull_request.clone()))
+                        .collect();
+                    Ok((merged, pending, next_skipped))
                 }
+                PrState::Closed => Err(ExecutorError::PullRequestNotOpen {
+                    pull_request: step.pull_request.clone(),
+                    state: PrState::Closed,
+                }),
+                PrState::Open => {
+                    let actual_sha = edge.live_head_sha(&step.pull_request)?;
+                    if actual_sha != step.expected_head_sha {
+                        return Err(ExecutorError::HeadShaMismatch {
+                            pull_request: step.pull_request.clone(),
+                            expected: step.expected_head_sha.clone(),
+                            actual: actual_sha,
+                        });
+                    }
 
-                match edge.submit_merge(step)? {
-                    MergeSubmitResult::MergedImmediately => {
-                        journal
-                            .append(&TrainJournalEvent::MergeCompleted {
-                                pull_request: step.pull_request.clone(),
-                                merge_uuid: "immediate".to_owned(),
-                                merged: true,
-                                detail: None,
-                                recorded_at: now,
-                            })
-                            .map_err(|err| ExecutorError::Journal(err.to_string()))?;
-                        let next_merged = merged
-                            .into_iter()
-                            .chain(std::iter::once(step.pull_request.clone()))
-                            .collect();
-                        Ok((next_merged, pending, skipped))
-                    }
-                    MergeSubmitResult::AsyncPending { merge_uuid } => {
-                        journal
-                            .append(&TrainJournalEvent::MergePending {
-                                pull_request: step.pull_request.clone(),
-                                merge_uuid: merge_uuid.clone(),
-                                recorded_at: now,
-                            })
-                            .map_err(|err| ExecutorError::Journal(err.to_string()))?;
-                        let next_pending = pending
-                            .into_iter()
-                            .chain(std::iter::once((step.pull_request.clone(), merge_uuid)))
-                            .collect();
-                        Ok((merged, next_pending, skipped))
+                    match edge.submit_merge(step)? {
+                        MergeSubmitResult::MergedImmediately => {
+                            journal
+                                .append(&TrainJournalEvent::MergeCompleted {
+                                    pull_request: step.pull_request.clone(),
+                                    merge_uuid: "immediate".to_owned(),
+                                    merged: true,
+                                    detail: None,
+                                    recorded_at: now,
+                                })
+                                .map_err(|err| ExecutorError::Journal(err.to_string()))?;
+                            let next_merged = merged
+                                .into_iter()
+                                .chain(std::iter::once(step.pull_request.clone()))
+                                .collect();
+                            Ok((next_merged, pending, skipped))
+                        }
+                        MergeSubmitResult::AsyncPending { merge_uuid } => {
+                            journal
+                                .append(&TrainJournalEvent::MergePending {
+                                    pull_request: step.pull_request.clone(),
+                                    merge_uuid: merge_uuid.clone(),
+                                    recorded_at: now,
+                                })
+                                .map_err(|err| ExecutorError::Journal(err.to_string()))?;
+                            let next_pending = pending
+                                .into_iter()
+                                .chain(std::iter::once((step.pull_request.clone(), merge_uuid)))
+                                .collect();
+                            Ok((merged, next_pending, skipped))
+                        }
                     }
                 }
-            }
+            },
         },
     )?;
 
@@ -493,6 +527,98 @@ pub fn execute_merge_train<E: MergeExecutorEdge>(
         skipped,
         post_merge_syncs,
     })
+}
+
+/// Outcome of a non-interactive `gh pr merge` invocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GhMergeOutcome {
+    /// The pull request was `OPEN` and `gh pr merge` succeeded.
+    Merged,
+    /// The pull request was already `MERGED` before invoking `gh pr merge`.
+    AlreadyMerged,
+}
+
+/// Pure argument list for a non-interactive `gh pr merge` invocation.
+#[must_use]
+pub fn gh_pr_merge_args(step: &LandingStep) -> Vec<String> {
+    vec![
+        "pr".to_owned(),
+        "merge".to_owned(),
+        step.pull_request.number.to_string(),
+        "--repo".to_owned(),
+        step.pull_request.repository.clone(),
+        "--merge".to_owned(),
+        "--match-head-commit".to_owned(),
+        step.expected_head_sha.clone(),
+    ]
+}
+
+/// Builds a non-interactive `gh pr merge` [`Command`] with `stdin` bound to
+/// [`Stdio::null()`] so `gh` can never block on interactive prompts such as
+/// `Delete the branch locally? (y/N)`.
+#[must_use]
+pub fn build_gh_pr_merge_command(step: &LandingStep, token: &str) -> Command {
+    let mut cmd = Command::new("gh");
+    cmd.args(gh_pr_merge_args(step))
+        .env_remove("GH_TOKEN")
+        .env("GITHUB_TOKEN", token)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    cmd
+}
+
+/// Verifies `live_state` is [`PrState::Open`] before invoking `gh pr merge`
+/// non-interactively (`stdin` bound to [`Stdio::null()`]).
+///
+/// # Errors
+///
+/// Returns [`ExecutorError::PullRequestNotOpen`] when `live_state` is
+/// [`PrState::Closed`], or [`ExecutorError::MergeFailed`] if `gh` fails to
+/// spawn or exits non-zero.
+pub fn run_gh_pr_merge(
+    step: &LandingStep,
+    live_state: PrState,
+    token: &str,
+) -> Result<GhMergeOutcome, ExecutorError> {
+    run_gh_pr_merge_with_command(step, live_state, || build_gh_pr_merge_command(step, token))
+}
+
+fn run_gh_pr_merge_with_command(
+    step: &LandingStep,
+    live_state: PrState,
+    make_command: impl FnOnce() -> Command,
+) -> Result<GhMergeOutcome, ExecutorError> {
+    match live_state {
+        PrState::Merged => Ok(GhMergeOutcome::AlreadyMerged),
+        PrState::Closed => Err(ExecutorError::PullRequestNotOpen {
+            pull_request: step.pull_request.clone(),
+            state: PrState::Closed,
+        }),
+        PrState::Open => {
+            let output = make_command()
+                .stdin(Stdio::null())
+                .output()
+                .map_err(|err| ExecutorError::MergeFailed {
+                    pull_request: step.pull_request.clone(),
+                    detail: err.to_string(),
+                })?;
+            if output.status.success() {
+                Ok(GhMergeOutcome::Merged)
+            } else {
+                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+                let detail = if stderr.is_empty() {
+                    format!("gh pr merge exited with {}", output.status)
+                } else {
+                    stderr
+                };
+                Err(ExecutorError::MergeFailed {
+                    pull_request: step.pull_request.clone(),
+                    detail,
+                })
+            }
+        }
+    }
 }
 
 /// Fetches `origin` in `checkout` and fast-forwards `default_branch` to
@@ -556,6 +682,7 @@ pub fn post_merge_sync_checkout(
     let is_ancestor = Command::new("git")
         .current_dir(checkout)
         .args(["merge-base", "--is-ancestor", &local_sha, &remote_sha])
+        .stdin(Stdio::null())
         .status()
         .is_ok_and(|s| s.success());
     if !is_ancestor {
@@ -579,6 +706,7 @@ fn run_git(dir: &Path, args: &[&str]) -> Result<String, String> {
     let output = Command::new("git")
         .current_dir(dir)
         .args(args)
+        .stdin(Stdio::null())
         .output()
         .map_err(|err| err.to_string())?;
     if output.status.success() {
@@ -595,12 +723,17 @@ mod tests {
     use crate::plan::model::{PlannedPr, PlannedRepo, PrState, StackInfo, Unit};
 
     struct FakeEdge {
+        live_states: std::collections::BTreeMap<PrRef, PrState>,
         live_shas: std::collections::BTreeMap<PrRef, String>,
         polled: std::collections::BTreeMap<String, PendingMergeStatus>,
         submitted: Vec<PrRef>,
     }
 
     impl MergeExecutorEdge for FakeEdge {
+        fn live_pr_state(&self, pr: &PrRef) -> Result<PrState, ExecutorError> {
+            Ok(self.live_states.get(pr).copied().unwrap_or(PrState::Open))
+        }
+
         fn live_head_sha(&self, pr: &PrRef) -> Result<String, ExecutorError> {
             self.live_shas
                 .get(pr)
@@ -867,6 +1000,7 @@ mod tests {
 
         let mut journal = TrainJournal::new(dir.path().join("journal.jsonl"));
         let mut edge = FakeEdge {
+            live_states: std::collections::BTreeMap::new(),
             live_shas: [(pr2.clone(), "222".to_owned())].into_iter().collect(),
             polled: [("stack-uuid-42".to_owned(), PendingMergeStatus::Merged)]
                 .into_iter()
@@ -967,6 +1101,177 @@ mod tests {
             std::fs::read_to_string(clone_b.join("f.txt"))?,
             "dirty local edit\n"
         );
+        Ok(())
+    }
+
+    fn single_pr_plan(pr: &PrRef, head_sha: &str) -> MergePlan {
+        MergePlan {
+            owner: "nhooey".to_owned(),
+            repositories: vec![PlannedRepo {
+                repository: pr.repository.clone(),
+                default_branch: Some("master".to_owned()),
+                default_tip: Some("0000000".to_owned()),
+                checkout: None,
+                checkout_error: None,
+                units: vec![pr.clone()],
+            }],
+            units: vec![Unit {
+                unit: pr.clone(),
+                kind: UnitKind::Single,
+                repository: pr.repository.clone(),
+                stack_id: None,
+                pull_requests: vec![pr.clone()],
+                cut_at: None,
+                below_cut: vec![pr.clone()],
+            }],
+            edges: Vec::new(),
+            pull_requests: vec![PlannedPr {
+                pull_request: pr.clone(),
+                repository: pr.repository.clone(),
+                number: pr.number,
+                title: "Standalone PR".to_owned(),
+                state: PrState::Open,
+                head_branch: "feature".to_owned(),
+                head_commit: head_sha.to_owned(),
+                base_branch: "master".to_owned(),
+                stack: None,
+                unit: Some(pr.clone()),
+                gates: Vec::new(),
+                outcome: PrOutcome::Merges,
+                waits_on: Vec::new(),
+            }],
+            unlisted_pull_requests: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn verifies_open_state_and_handles_already_merged_and_closed_prs()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let pr_open = PrRef::parse("nhooey/repo#10")?;
+        let pr_merged = PrRef::parse("nhooey/repo#11")?;
+        let pr_closed = PrRef::parse("nhooey/repo#12")?;
+
+        // OPEN PR proceeds to submit_merge after SHA verification.
+        let mut open_journal = TrainJournal::new(dir.path().join("open.jsonl"));
+        let mut open_edge = FakeEdge {
+            live_states: [(pr_open.clone(), PrState::Open)].into_iter().collect(),
+            live_shas: [(pr_open.clone(), "aaa1111".to_owned())]
+                .into_iter()
+                .collect(),
+            polled: std::collections::BTreeMap::new(),
+            submitted: Vec::new(),
+        };
+        let open_summary = execute_merge_train(
+            &single_pr_plan(&pr_open, "aaa1111"),
+            &TrainJournalState::default(),
+            &mut open_journal,
+            &mut open_edge,
+            Timestamp::UNIX_EPOCH,
+        )?;
+        assert_eq!(open_summary.merged, vec![pr_open.clone()]);
+        assert_eq!(open_edge.submitted, vec![pr_open]);
+
+        // Already MERGED PR skips submit_merge and records completion in journal.
+        let mut merged_journal = TrainJournal::new(dir.path().join("merged.jsonl"));
+        let mut merged_edge = FakeEdge {
+            live_states: [(pr_merged.clone(), PrState::Merged)].into_iter().collect(),
+            live_shas: std::collections::BTreeMap::new(),
+            polled: std::collections::BTreeMap::new(),
+            submitted: Vec::new(),
+        };
+        let merged_summary = execute_merge_train(
+            &single_pr_plan(&pr_merged, "bbb2222"),
+            &TrainJournalState::default(),
+            &mut merged_journal,
+            &mut merged_edge,
+            Timestamp::UNIX_EPOCH,
+        )?;
+        assert!(merged_summary.merged.is_empty());
+        assert_eq!(merged_summary.skipped, vec![pr_merged.clone()]);
+        assert!(merged_edge.submitted.is_empty());
+        let (replayed, _) = merged_journal.load()?;
+        assert_eq!(replayed.completed_merges.get(&pr_merged), Some(&true));
+
+        // CLOSED PR fails with PullRequestNotOpen without submitting a merge.
+        let mut closed_journal = TrainJournal::new(dir.path().join("closed.jsonl"));
+        let mut closed_edge = FakeEdge {
+            live_states: [(pr_closed.clone(), PrState::Closed)].into_iter().collect(),
+            live_shas: std::collections::BTreeMap::new(),
+            polled: std::collections::BTreeMap::new(),
+            submitted: Vec::new(),
+        };
+        let closed_err = execute_merge_train(
+            &single_pr_plan(&pr_closed, "ccc3333"),
+            &TrainJournalState::default(),
+            &mut closed_journal,
+            &mut closed_edge,
+            Timestamp::UNIX_EPOCH,
+        );
+        assert!(matches!(
+            closed_err,
+            Err(ExecutorError::PullRequestNotOpen {
+                state: PrState::Closed,
+                ..
+            })
+        ));
+        assert!(closed_edge.submitted.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn gh_pr_merge_helper_checks_state_and_binds_stdin_to_null()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let step = LandingStep {
+            pull_request: PrRef::parse("nhooey/repo#42")?,
+            expected_head_sha: "deadbeef1234".to_owned(),
+            method: MergeMethod::MergeCommit,
+        };
+
+        assert_eq!(
+            gh_pr_merge_args(&step),
+            vec![
+                "pr",
+                "merge",
+                "42",
+                "--repo",
+                "nhooey/repo",
+                "--merge",
+                "--match-head-commit",
+                "deadbeef1234",
+            ]
+        );
+
+        let cmd = build_gh_pr_merge_command(&step, "test-token");
+        assert_eq!(cmd.get_program(), "gh");
+
+        // Already-merged PR returns AlreadyMerged without spawning any subprocess.
+        let merged = run_gh_pr_merge_with_command(&step, PrState::Merged, || {
+            Command::new("/example/never-executed")
+        })?;
+        assert_eq!(merged, GhMergeOutcome::AlreadyMerged);
+
+        // Closed PR fails with PullRequestNotOpen without spawning any subprocess.
+        let closed = run_gh_pr_merge_with_command(&step, PrState::Closed, || {
+            Command::new("/example/never-executed")
+        });
+        assert!(matches!(
+            closed,
+            Err(ExecutorError::PullRequestNotOpen {
+                state: PrState::Closed,
+                ..
+            })
+        ));
+
+        // OPEN PR spawns with stdin bound to Stdio::null(), so a child reading
+        // stdin (like `Delete the branch locally? (y/N)`) receives immediate EOF
+        // instead of hanging.
+        let outcome = run_gh_pr_merge_with_command(&step, PrState::Open, || {
+            let mut probe = Command::new("sh");
+            probe.args(["-c", "if read -r _prompt; then exit 1; else exit 0; fi"]);
+            probe
+        })?;
+        assert_eq!(outcome, GhMergeOutcome::Merged);
         Ok(())
     }
 }
