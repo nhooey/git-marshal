@@ -48,7 +48,7 @@ Commands that contact GitHub (`sync`, `check`, `edit-body`, `rewrite`, `close`, 
 Offline commands (`render`, `guard`, `prepare-commit-msg`, `stack build`, `stack status`, and `config show`) never read `GH_TOKEN`/`GITHUB_TOKEN`, never probe SecretSpec manifests, and never invoke `secretspec`.
 
 1. **Environment variables:** `GH_TOKEN`, then `GITHUB_TOKEN` for standard operations; elevated merge operations (`git-merge-train` merges and `git-marshal auth exec --scope merge`) skip this layer so everyday tokens never bypass merge elevation.
-2. **CLI flags:** `--secretspec-file <path>`, `--secretspec-profile <name>`, and `--secretspec-secret <KEY>` on both `git-marshal` and `git-merge-train`.
+2. **CLI flags:** `--secretspec-file <path>` (pass `""` to unset an earlier layer back to auto-discovery), `--secretspec-profile <name>`, and `--secretspec-secret <KEY>` on both `git-marshal` and `git-merge-train`.
 3. **Layered configuration:** merged in strict precedence order from shipped defaults (`crates/git-marshal-core/src/forge/defaults.toml`) -> user config (`${XDG_CONFIG_HOME:-~/.config}/git-marshal/config.toml`) -> project config (`<repo-root>/.git-marshal.toml`) -> environment variables (`GIT_MARSHAL_AUTH_SECRETSPEC_FILE`, `GIT_MARSHAL_AUTH_SECRETSPEC_PROFILE`, `GIT_MARSHAL_AUTH_SECRETSPEC_MERGE_PROFILE`, `GIT_MARSHAL_AUTH_SECRETSPEC_SECRET`) -> CLI flags.
 4. **Auto-discovery:** `./secretspec.toml` in the repository root when it declares the requested secret under the active profile, then `${XDG_CONFIG_HOME:-~/.config}/secretspec/github.toml`.
 
