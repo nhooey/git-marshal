@@ -48,9 +48,9 @@ use crate::watch::{
 
 #[derive(Debug, Clone, Default, Args)]
 struct SecretSpecArgs {
-    /// Path to a SecretSpec TOML file used when GH_TOKEN/GITHUB_TOKEN is unset.
+    /// Path to a SecretSpec TOML file used when GH_TOKEN/GITHUB_TOKEN is unset (pass "" to unset).
     #[arg(long, global = true)]
-    secretspec_file: Option<PathBuf>,
+    secretspec_file: Option<OsString>,
 
     /// SecretSpec profile to read when falling back to SecretSpec.
     #[arg(long, global = true)]
@@ -64,7 +64,7 @@ struct SecretSpecArgs {
 impl SecretSpecArgs {
     fn to_auth_flags(&self) -> AuthFlags {
         AuthFlags {
-            secretspec_file: self.secretspec_file.clone(),
+            secretspec_file: self.secretspec_file.as_ref().map(PathBuf::from),
             secretspec_profile: self.secretspec_profile.clone(),
             secretspec_secret: self.secretspec_secret.clone(),
         }
@@ -1874,6 +1874,23 @@ mod tests {
                         OsString::from("user"),
                     ]
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn secretspec_file_accepts_empty_string_to_unset() -> Result<(), clap::Error> {
+        let separate = Cli::try_parse_from(["git-marshal", "sync", "--secretspec-file", ""])?;
+        assert_eq!(
+            separate.auth.to_auth_flags().secretspec_file,
+            Some(PathBuf::new())
+        );
+
+        let attached =
+            Cli::try_parse_from(["git-marshal", "--secretspec-file=", "config", "show"])?;
+        assert_eq!(
+            attached.auth.to_auth_flags().secretspec_file,
+            Some(PathBuf::new())
+        );
         Ok(())
     }
 }
