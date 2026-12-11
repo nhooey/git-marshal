@@ -11,6 +11,7 @@ pub mod close;
 pub mod git;
 pub mod merge;
 pub mod prepare_commit_msg;
+pub mod resource_gate;
 pub mod rewrite;
 pub mod stack;
 pub mod status;

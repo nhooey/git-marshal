@@ -565,14 +565,10 @@ impl RepoTestWorkspace for GitWorktreeWorkspace {
         command: &str,
         caller_path: Option<&str>,
     ) -> Result<bool, TestRunnerError> {
-        let mut cmd = Command::new("sh");
-        cmd.current_dir(&self.worktree_dir).args(["-c", command]);
-        if let Some(path) = caller_path {
-            cmd.env("PATH", path);
-        }
-        let status = cmd
-            .status()
-            .map_err(|err| TestRunnerError::TestSpawn(err.to_string()))?;
+        let status =
+            crate::resource_gate::build_test_command(command, &self.worktree_dir, caller_path)
+                .status()
+                .map_err(|err| TestRunnerError::TestSpawn(err.to_string()))?;
         Ok(status.success())
     }
 
