@@ -1,6 +1,6 @@
 [package]
 name = "git-marshal"
-description = "Pull request sync, rewrite, close, single-commit restacking, and status tooling"
+description = "Pull request, stack, and merge-train tooling"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

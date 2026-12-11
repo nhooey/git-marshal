@@ -1,4 +1,4 @@
-//! Resumable append-only JSONL journal for `git-merge-train` runs.
+//! Resumable append-only JSONL journal for `git-marshal merge` runs.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -7,7 +7,7 @@ use git_marshal_core::journal::{JournalError, JournalFile, JournalRead, Truncate
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
-use crate::plan::model::PrRef;
+use crate::merge::plan::model::PrRef;
 
 /// Why a pull request departed from an active merge-train run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -137,7 +137,7 @@ pub fn replay_events(events: &[TrainJournalEvent]) -> TrainJournalState {
         })
 }
 
-/// Computes the default state path `~/.local/state/git-merge-train/<run>/journal.jsonl`
+/// Computes the default state path `~/.local/state/git-marshal/merge/<run>/journal.jsonl`
 /// (honoring `XDG_STATE_HOME` when set).
 #[must_use]
 pub fn default_journal_path(run_id: &str) -> PathBuf {
@@ -147,7 +147,8 @@ pub fn default_journal_path(run_id: &str) -> PathBuf {
             let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_owned());
             PathBuf::from(home).join(".local").join("state")
         });
-    base.join("git-merge-train")
+    base.join("git-marshal")
+        .join("merge")
         .join(run_id)
         .join("journal.jsonl")
 }

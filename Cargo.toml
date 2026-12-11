@@ -3,7 +3,6 @@ resolver = "3"
 members = [
   "crates/git-marshal-core",
   "crates/git-marshal",
-  "crates/git-merge-train",
 ]
 
 [workspace.package]

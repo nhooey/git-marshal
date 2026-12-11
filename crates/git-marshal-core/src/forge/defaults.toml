@@ -1,4 +1,4 @@
-# Shipped default configuration for git-marshal and git-merge-train.
+# Shipped default configuration for git-marshal.
 # Copy any section you want to override into:
 #   - ${XDG_CONFIG_HOME:-~/.config}/git-marshal/config.toml (user layer)
 #   - <repo-root>/.git-marshal.toml (project layer)
@@ -14,8 +14,8 @@ file = ""
 # Cannot be left empty.
 profile = "default"
 
-# SecretSpec profile name for elevated merge operations in git-merge-train and
-# `git-marshal auth exec --scope merge`.
+# SecretSpec profile name for elevated merge operations in `git-marshal merge`
+# and `git-marshal auth exec --scope merge`.
 # Allowed values: any non-empty profile name declared in the SecretSpec manifest.
 # Cannot be left empty.
 merge_profile = "pull-request-merge"

@@ -7,12 +7,11 @@ Pull request, stack, and merge-train tooling written in Rust and packaged as a N
 | Crate | Kind | Purpose |
 | --- | --- | --- |
 | `crates/git-marshal-core` | library | Pure functional core (commit-message linter, `comrak` GFM AST utilities, stack DAG model, resumable JSONL journal) and the `Forge` effect trait with an offline `FakeForge` and a `GitHubForge` client |
-| `crates/git-marshal` | binary | Pull request sync, rewrite, close, single-commit stack restacking, status, watcher, and activity CLI |
-| `crates/git-merge-train` | binary | Multi-repository merge-train planner, combined tester, and resumable landing runner |
+| `crates/git-marshal` | binary | Pull request sync, rewrite, close, single-commit stack restacking, multi-repository merge trains, status, watcher, and activity CLI |
 
 ## Installing
 
-- **With Nix:** `nix run github:nhooey/git-marshal -- --version`, or build `packages.<system>.git-marshal` and `packages.<system>.git-merge-train`.
+- **With Nix:** `nix run github:nhooey/git-marshal -- --version`, or build `packages.<system>.git-marshal`.
 - **With Cargo:** `cargo build --workspace` from a clone.
 
 Requirements:
@@ -37,6 +36,7 @@ Pass `-C <path>` (repeatable, matching `git -C`) to run any subcommand in anothe
 - **`git-marshal sync`:** creates or updates the open pull request so it mirrors its commits, enforces the single-commit policy unless an allowed `Multi-commit:` trailer is present, verifies read-back, and refuses to overwrite unfolded hand-edited text unless `--dropped-text-saved <file>` or `--force` is passed.
 - **`git-marshal check`:** compares the live pull request against the rendered commit range byte for byte without mutating GitHub.
 - **`git-marshal edit-body`:** performs optimistic-concurrency body updates against the live pull request, writing a `git merge-file` three-way merge when the live body diverged from `--base-file`.
+- **`git-marshal merge`:** multi-repository merge-train subcommands (`plan`, `decide`, `conflicts`, `test`, `sync-checkout`, and `journal status`/`recover`) for deterministic planning, combined throwaway-branch testing with bisection, conflict work-file generation, and resumable landing.
 - **`git-marshal auth exec`:** resolves a GitHub token (`--scope standard` or `--scope merge`) and runs a child command with `GITHUB_TOKEN` injected strictly into the child environment (unsetting `GH_TOKEN` on `merge` scope) while forwarding the child exit code.
 - **`git-marshal config show`:** prints effective `[auth.secretspec]` configuration with per-key provenance comments, or the shipped `defaults.toml` verbatim with `--defaults`, without reading credentials or invoking `secretspec`.
 - **`git-marshal guard`:** evaluates PreToolUse hook JSON payloads on stdin to block hand-written `gh pr create --fill`, `gh pr edit --body`/`--title`, `gh api` mutations to `pulls`, and non-default `--base` retargets.
@@ -45,10 +45,10 @@ Pass `-C <path>` (repeatable, matching `git -C`) to run any subcommand in anothe
 ## Authentication
 
 Commands that contact GitHub (`sync`, `check`, `edit-body`, `rewrite`, `close`, `status`, `watch`, `activity`, `stack publish`, and `auth exec`) resolve a token across four layers.
-Offline commands (`render`, `guard`, `prepare-commit-msg`, `stack build`, `stack status`, and `config show`) never read `GH_TOKEN`/`GITHUB_TOKEN`, never probe SecretSpec manifests, and never invoke `secretspec`.
+Offline commands (`render`, `guard`, `prepare-commit-msg`, `stack build`, `stack status`, `merge plan`, `merge decide`, `merge conflicts`, `merge sync-checkout`, `merge journal`, and `config show`) never read `GH_TOKEN`/`GITHUB_TOKEN`, never probe SecretSpec manifests, and never invoke `secretspec`.
 
-1. **Environment variables:** `GH_TOKEN`, then `GITHUB_TOKEN` for standard operations; elevated merge operations (`git-merge-train` merges and `git-marshal auth exec --scope merge`) skip this layer so everyday tokens never bypass merge elevation.
-2. **CLI flags:** `--secretspec-file <path>` (pass `""` to unset an earlier layer back to auto-discovery), `--secretspec-profile <name>`, and `--secretspec-secret <KEY>` on both `git-marshal` and `git-merge-train`.
+1. **Environment variables:** `GH_TOKEN`, then `GITHUB_TOKEN` for standard operations; elevated merge operations (`git-marshal merge` and `git-marshal auth exec --scope merge`) skip this layer so everyday tokens never bypass merge elevation.
+2. **CLI flags:** `--secretspec-file <path>` (pass `""` to unset an earlier layer back to auto-discovery), `--secretspec-profile <name>`, and `--secretspec-secret <KEY>`.
 3. **Layered configuration:** merged in strict precedence order from shipped defaults (`crates/git-marshal-core/src/forge/defaults.toml`) -> user config (`${XDG_CONFIG_HOME:-~/.config}/git-marshal/config.toml`) -> project config (`<repo-root>/.git-marshal.toml`) -> environment variables (`GIT_MARSHAL_AUTH_SECRETSPEC_FILE`, `GIT_MARSHAL_AUTH_SECRETSPEC_PROFILE`, `GIT_MARSHAL_AUTH_SECRETSPEC_MERGE_PROFILE`, `GIT_MARSHAL_AUTH_SECRETSPEC_SECRET`) -> CLI flags.
 4. **Auto-discovery:** `./secretspec.toml` in the repository root when it declares the requested secret under the active profile, then `${XDG_CONFIG_HOME:-~/.config}/secretspec/github.toml`.
 
@@ -67,7 +67,7 @@ secret = "GITHUB_TOKEN"
 User and project TOML files may be sparse or empty, overriding only the keys they set.
 Omitting `file` inherits the value from earlier layers, while setting `file = ""` in a later layer unsets any earlier `file` back to auto-discovery.
 Unknown sections or keys and empty `profile`, `merge_profile`, or `secret` values fail validation with actionable errors.
-Run `git-marshal config show` (or `git-merge-train config show`) to inspect effective values with per-key provenance comments, or pass `--defaults` to print the shipped `defaults.toml` verbatim with comments.
+Run `git-marshal config show` to inspect effective values with per-key provenance comments, or pass `--defaults` to print the shipped `defaults.toml` verbatim with comments.
 
 ### Profiles, reasons, and `auth exec`
 

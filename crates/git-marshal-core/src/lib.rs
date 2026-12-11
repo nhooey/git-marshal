@@ -1,7 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Pure functional core and GitHub forge boundary for `git-marshal` and
-//! `git-merge-train`.
+//! Pure functional core and GitHub forge boundary for `git-marshal`.
 
 pub mod attribution;
 pub mod commit;

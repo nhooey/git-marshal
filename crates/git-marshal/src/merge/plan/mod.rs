@@ -6,10 +6,10 @@ pub mod gates;
 pub mod graph;
 pub mod model;
 
-use crate::journal::TrainJournalState;
-use crate::plan::gates::{check_closed_refusal, evaluate_decision, evaluate_plan};
-use crate::plan::graph::resolve_graph;
-use crate::plan::model::{FactsDocument, MergePlan, PlanError, TestResults};
+use crate::merge::journal::TrainJournalState;
+use crate::merge::plan::gates::{check_closed_refusal, evaluate_decision, evaluate_plan};
+use crate::merge::plan::graph::resolve_graph;
+use crate::merge::plan::model::{FactsDocument, MergePlan, PlanError, TestResults};
 
 /// Builds a deterministic [`MergePlan`] from `facts`, enforcing closed-PR
 /// refusals against `prior_journal`, commit-message format gates, and
@@ -38,9 +38,9 @@ pub fn decide_merges(plan: &MergePlan, results: &TestResults) -> MergePlan {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::journal::{DepartureCause, TrainJournalEvent, replay_events};
-    use crate::plan::conflicts::build_conflict_work_file;
-    use crate::plan::model::{
+    use crate::merge::journal::{DepartureCause, TrainJournalEvent, replay_events};
+    use crate::merge::plan::conflicts::build_conflict_work_file;
+    use crate::merge::plan::model::{
         AfterEdge, CheckStatus, CommitInfo, ConflictEntry, Mergeable, PrFacts, PrOutcome, PrRef,
         PrState, RepoFacts, RepoTestResult, RepoTestStatus, TestedHead,
     };

@@ -219,7 +219,7 @@ impl PrFacts {
     }
 }
 
-/// Complete input facts document for `git-merge-train plan`.
+/// Complete input facts document for `git-marshal merge plan`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FactsDocument {
     pub owner: String,
@@ -386,7 +386,7 @@ pub struct UnlistedPr {
     pub state: PrState,
 }
 
-/// Deterministic merge plan output of `git-merge-train plan` and `decide`.
+/// Deterministic merge plan output of `git-marshal merge plan` and `decide`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MergePlan {
     pub owner: String,
