@@ -1895,7 +1895,7 @@ secret = "GH_PAT"
         let plan = plan_auth(
             AuthScope::Merge,
             &AuthFlags::default(),
-            "git-merge-train merge",
+            "git-marshal merge",
             &inputs,
         )?;
         let runner = MockRunner::returning_err(AuthError::SecretSpecFailed {

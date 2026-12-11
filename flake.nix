@@ -96,26 +96,16 @@
           packages = {
             git-marshal = buildBinary {
               pname = "git-marshal";
-              description = "Pull request sync, rewrite, close, single-commit restacking, and status tooling";
-            };
-            git-merge-train = buildBinary {
-              pname = "git-merge-train";
-              description = "Multi-repository merge train planner, combined tester, and resumable landing runner";
+              description = "Pull request, stack, and merge-train tooling";
             };
             default = config.packages.git-marshal;
           };
 
           checks = {
             package = config.packages.default;
-            git-merge-train = config.packages.git-merge-train;
 
             package-runs = pkgs.testers.testVersion {
               package = config.packages.git-marshal;
-              version = workspaceVersion;
-            };
-
-            package-runs-merge-train = pkgs.testers.testVersion {
-              package = config.packages.git-merge-train;
               version = workspaceVersion;
             };
 

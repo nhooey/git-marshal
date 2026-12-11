@@ -12,8 +12,8 @@ use git_marshal_core::forge::auth::{
 use jiff::Timestamp;
 use thiserror::Error;
 
-use crate::journal::{TrainJournal, TrainJournalEvent, TrainJournalState};
-use crate::plan::model::{MergePlan, PrOutcome, PrRef, PrState, UnitKind};
+use crate::merge::journal::{TrainJournal, TrainJournalEvent, TrainJournalState};
+use crate::merge::plan::model::{MergePlan, PrOutcome, PrRef, PrState, UnitKind};
 
 /// How a unit is merged on GitHub.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -254,7 +254,7 @@ fn validate_merge_auth_preflight(
     inputs: &AuthInputs,
     read_file: impl Fn(&Path) -> Option<String>,
 ) -> Result<(), ExecutorError> {
-    match plan_merge_auth(flags, "git-merge-train preflight", inputs) {
+    match plan_merge_auth(flags, "git-marshal merge preflight", inputs) {
         Ok(AuthPlan::SecretSpec {
             file,
             profile,
@@ -719,8 +719,8 @@ fn run_git(dir: &Path, args: &[&str]) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::journal::replay_events;
-    use crate::plan::model::{PlannedPr, PlannedRepo, PrState, StackInfo, Unit};
+    use crate::merge::journal::replay_events;
+    use crate::merge::plan::model::{PlannedPr, PlannedRepo, PrState, StackInfo, Unit};
 
     struct FakeEdge {
         live_states: std::collections::BTreeMap<PrRef, PrState>,
@@ -800,18 +800,18 @@ mod tests {
         };
 
         assert_eq!(
-            plan_read_auth(&AuthFlags::default(), "git-merge-train plan", &inputs)?,
+            plan_read_auth(&AuthFlags::default(), "git-marshal merge plan", &inputs)?,
             AuthPlan::EnvVar { name: "GH_TOKEN" }
         );
 
-        let merge_plan = plan_merge_auth(&AuthFlags::default(), "git-merge-train merge", &inputs)?;
+        let merge_plan = plan_merge_auth(&AuthFlags::default(), "git-marshal merge", &inputs)?;
         assert_eq!(
             merge_plan,
             AuthPlan::SecretSpec {
                 file: user_file.clone(),
                 profile: "pull-request-merge".to_owned(),
                 secret: "GITHUB_TOKEN".to_owned(),
-                reason: "git-merge-train merge".to_owned(),
+                reason: "git-marshal merge".to_owned(),
                 source: git_marshal_core::forge::auth::AuthSource::UserAutoDiscovery,
             }
         );
@@ -820,7 +820,7 @@ mod tests {
         env_profile_inputs.secretspec_profile_env = Some("custom-merge".to_owned());
         let env_merge_plan = plan_merge_auth(
             &AuthFlags::default(),
-            "git-merge-train merge",
+            "git-marshal merge",
             &env_profile_inputs,
         )?;
         assert_eq!(
@@ -829,7 +829,7 @@ mod tests {
                 file: user_file,
                 profile: "custom-merge".to_owned(),
                 secret: "GITHUB_TOKEN".to_owned(),
-                reason: "git-merge-train merge".to_owned(),
+                reason: "git-marshal merge".to_owned(),
                 source: git_marshal_core::forge::auth::AuthSource::UserAutoDiscovery,
             }
         );

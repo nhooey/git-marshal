@@ -6,7 +6,7 @@ use std::process::Command;
 
 use thiserror::Error;
 
-use crate::plan::model::{
+use crate::merge::plan::model::{
     ConflictEntry, MergePlan, PlannedPr, PlannedRepo, PrOutcome, PrRef, RepoTestResult,
     RepoTestStatus, TestResults, TestedHead, Unit, UnitFailure,
 };
@@ -527,10 +527,10 @@ impl RepoTestWorkspace for GitWorktreeWorkspace {
     fn try_merge_commit(&mut self, commit: &str) -> Result<MergeTrialOutcome, TestRunnerError> {
         let output = Command::new("git")
             .current_dir(&self.worktree_dir)
-            .env("GIT_AUTHOR_NAME", "git-merge-train")
-            .env("GIT_AUTHOR_EMAIL", "git-merge-train@local")
-            .env("GIT_COMMITTER_NAME", "git-merge-train")
-            .env("GIT_COMMITTER_EMAIL", "git-merge-train@local")
+            .env("GIT_AUTHOR_NAME", "git-marshal")
+            .env("GIT_AUTHOR_EMAIL", "git-marshal@local")
+            .env("GIT_COMMITTER_NAME", "git-marshal")
+            .env("GIT_COMMITTER_EMAIL", "git-marshal@local")
             .args(["merge", "--no-ff", "--no-edit", commit])
             .output()
             .map_err(|err| TestRunnerError::GitCommand {

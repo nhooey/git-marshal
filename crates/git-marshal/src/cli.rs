@@ -24,6 +24,14 @@ use crate::body::edit::{EditBodyOutcome, edit_body_optimistic};
 use crate::body::guard::{GuardMode, evaluate_hook_payload, mode_from_preferences};
 use crate::close::{CliCloseArchiveEdge, CloseOutcome, CloseRequest, execute_close};
 use crate::git::LocalRepo;
+use crate::merge::executor::{check_merge_auth_preflight, post_merge_sync_checkout};
+use crate::merge::journal::TrainJournal;
+use crate::merge::plan::conflicts::build_conflict_work_file;
+use crate::merge::plan::model::{FactsDocument, MergePlan, TestResults};
+use crate::merge::plan::{build_plan, decide_merges};
+use crate::merge::test_runner::{
+    GitWorktreeWorkspace, TestRunnerConfig, TestRunnerError, run_plan_combined_tests,
+};
 use crate::prepare_commit_msg::{
     detect_session_attributions_from_env, prepare_commit_msg_file_with_replace,
 };
@@ -75,7 +83,7 @@ impl SecretSpecArgs {
 #[command(
     name = "git-marshal",
     version,
-    about = "Pull request sync, rewrite, close, single-commit restacking, and status tooling"
+    about = "Pull request, stack, and merge-train tooling"
 )]
 pub struct Cli {
     /// Run as if git-marshal was started in `<PATH>` instead of the current working directory.
@@ -257,6 +265,12 @@ enum Command {
         action: StackCommand,
     },
 
+    /// Plan, test, decide, and manage multi-repository merge trains.
+    Merge {
+        #[command(subcommand)]
+        action: MergeCommand,
+    },
+
     /// Validate a PreToolUse hook JSON payload on stdin to block hand-written PR mutations.
     Guard {
         /// Explicit override for guard mode instead of reading preferences files.
@@ -392,6 +406,99 @@ enum StackCommand {
         /// Path to the resumable JSONL journal file.
         #[arg(long)]
         journal: PathBuf,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum MergeCommand {
+    /// Compute a deterministic multi-repository merge plan from facts JSON.
+    Plan {
+        /// Path to the facts JSON document.
+        #[arg(long)]
+        facts: PathBuf,
+
+        /// Optional prior run journal JSONL to allow omitting previously recorded closed PRs.
+        #[arg(long)]
+        journal: Option<PathBuf>,
+    },
+
+    /// Apply combined test results to a merge plan and compute final merge decisions.
+    Decide {
+        /// Path to the plan JSON document.
+        #[arg(long)]
+        plan: PathBuf,
+
+        /// Path to the combined test results JSON document.
+        #[arg(long)]
+        results: PathBuf,
+    },
+
+    /// Emit deterministic JSONL conflict work-files for agent resolution.
+    Conflicts {
+        /// Path to the combined test results JSON document.
+        #[arg(long)]
+        results: PathBuf,
+
+        /// Optional plan JSON document to add title, head_branch, and base_branch fields.
+        #[arg(long)]
+        plan: Option<PathBuf>,
+    },
+
+    /// Run throwaway-branch combined tests with conflict exclusion and bisection.
+    Test {
+        /// Path to the plan JSON document.
+        #[arg(long)]
+        plan: PathBuf,
+
+        /// Shell command run against each combined repository tree.
+        #[arg(long)]
+        test: String,
+
+        /// Maximum test invocations per repository during bisection.
+        #[arg(long, default_value_t = 8)]
+        max_tests: usize,
+
+        /// Skip the secretspec.toml preflight check (dry-run mode).
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Workspace directory containing secretspec.toml (defaults to cwd).
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+    },
+
+    /// Fetch origin and fast-forward a clean local default branch after merges land.
+    SyncCheckout {
+        /// Path to the local repository checkout.
+        #[arg(long)]
+        checkout: PathBuf,
+
+        /// Default branch name to fast-forward when clean and checked out.
+        #[arg(long)]
+        default_branch: String,
+    },
+
+    /// Inspect or recover a resumable merge-train JSONL run journal.
+    Journal {
+        #[command(subcommand)]
+        action: MergeJournalCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum MergeJournalCommand {
+    /// Print replayed state from a journal file as JSON.
+    Status {
+        /// Path to the JSONL journal file.
+        #[arg(long)]
+        file: PathBuf,
+    },
+
+    /// Truncate a partial trailing write at EOF if present.
+    Recover {
+        /// Path to the JSONL journal file.
+        #[arg(long)]
+        file: PathBuf,
     },
 }
 
@@ -588,6 +695,35 @@ pub fn run() -> i32 {
                 &auth_flags,
             ),
             StackCommand::Status { plan, journal } => run_stack_status(&plan, &journal),
+        },
+        Command::Merge { action } => match action {
+            MergeCommand::Plan { facts, journal } => run_merge_plan(&facts, journal.as_deref()),
+            MergeCommand::Decide { plan, results } => run_merge_decide(&plan, &results),
+            MergeCommand::Conflicts { results, plan } => {
+                run_merge_conflicts(&results, plan.as_deref())
+            }
+            MergeCommand::Test {
+                plan,
+                test,
+                max_tests,
+                dry_run,
+                workspace,
+            } => run_merge_test(
+                &plan,
+                &test,
+                max_tests,
+                dry_run,
+                workspace.as_deref(),
+                &auth_flags,
+            ),
+            MergeCommand::SyncCheckout {
+                checkout,
+                default_branch,
+            } => run_merge_sync_checkout(&checkout, &default_branch),
+            MergeCommand::Journal { action } => match action {
+                MergeJournalCommand::Status { file } => run_merge_journal_status(&file),
+                MergeJournalCommand::Recover { file } => run_merge_journal_recover(&file),
+            },
         },
         Command::Guard { mode } => run_guard(mode),
         Command::Auth { action } => match action {
@@ -1712,6 +1848,225 @@ fn build_github_forge(
     GitHubForge::from_token(token).map_err(|err| err.to_string())
 }
 
+fn run_merge_plan(facts_path: &Path, journal_path: Option<&Path>) -> i32 {
+    let facts: FactsDocument = match read_json(facts_path, "facts") {
+        Ok(doc) => doc,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return 2;
+        }
+    };
+
+    let prior_state = match journal_path {
+        Some(path) => {
+            let journal = TrainJournal::new(path);
+            match journal.load() {
+                Ok((state, _)) => Some(state),
+                Err(err) => {
+                    eprintln!("failed to load journal {}: {err}", path.display());
+                    return 2;
+                }
+            }
+        }
+        None => None,
+    };
+
+    match build_plan(&facts, prior_state.as_ref()) {
+        Ok(plan) => print_json(&plan),
+        Err(err) => {
+            eprintln!("{err}");
+            1
+        }
+    }
+}
+
+fn run_merge_decide(plan_path: &Path, results_path: &Path) -> i32 {
+    let plan: MergePlan = match read_json(plan_path, "plan") {
+        Ok(doc) => doc,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return 2;
+        }
+    };
+    let results: TestResults = match read_json(results_path, "results") {
+        Ok(doc) => doc,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return 2;
+        }
+    };
+
+    let decided = decide_merges(&plan, &results);
+    print_json(&decided)
+}
+
+fn run_merge_conflicts(results_path: &Path, plan_path: Option<&Path>) -> i32 {
+    let results: TestResults = match read_json(results_path, "results") {
+        Ok(doc) => doc,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return 2;
+        }
+    };
+    let plan: Option<MergePlan> = match plan_path {
+        Some(path) => match read_json(path, "plan") {
+            Ok(doc) => Some(doc),
+            Err(msg) => {
+                eprintln!("{msg}");
+                return 2;
+            }
+        },
+        None => None,
+    };
+
+    match build_conflict_work_file(&results, plan.as_ref()) {
+        Ok(output) => {
+            print!("{output}");
+            0
+        }
+        Err(err) => {
+            eprintln!("{err}");
+            2
+        }
+    }
+}
+
+fn run_merge_test(
+    plan_path: &Path,
+    test_command: &str,
+    max_tests: usize,
+    dry_run: bool,
+    workspace_dir: Option<&Path>,
+    auth_flags: &AuthFlags,
+) -> i32 {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let check_dir = workspace_dir.unwrap_or(&cwd);
+    if let Err(err) = check_merge_auth_preflight(check_dir, dry_run, auth_flags) {
+        eprintln!("{err}");
+        return 2;
+    }
+
+    let plan: MergePlan = match read_json(plan_path, "plan") {
+        Ok(doc) => doc,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return 2;
+        }
+    };
+
+    let config = TestRunnerConfig {
+        test_command: test_command.to_owned(),
+        max_tests,
+        caller_path: std::env::var("PATH").ok(),
+    };
+    let temp_root = std::env::temp_dir();
+
+    match run_plan_combined_tests(&plan, &config, |repo| {
+        let checkout = repo
+            .checkout
+            .as_deref()
+            .ok_or_else(|| TestRunnerError::MissingCheckout(repo.repository.clone()))?;
+        Ok(GitWorktreeWorkspace::new(
+            checkout,
+            &temp_root,
+            &repo.repository,
+        ))
+    }) {
+        Ok(results) => print_json(&results),
+        Err(err) => {
+            eprintln!("{err}");
+            1
+        }
+    }
+}
+
+fn run_merge_sync_checkout(checkout: &Path, default_branch: &str) -> i32 {
+    match post_merge_sync_checkout(checkout, default_branch) {
+        Ok(outcome) => {
+            println!("{outcome:?}");
+            0
+        }
+        Err(err) => {
+            eprintln!("{err}");
+            1
+        }
+    }
+}
+
+fn run_merge_journal_status(path: &Path) -> i32 {
+    let journal = TrainJournal::new(path);
+    match journal.load() {
+        Ok((state, tail)) => {
+            if let Some(truncated) = tail {
+                eprintln!(
+                    "warning: truncated trailing line {} at byte offset {} (run `git-marshal merge journal recover` to truncate)",
+                    truncated.line, truncated.valid_bytes
+                );
+            }
+            print_json(&state)
+        }
+        Err(err) => {
+            eprintln!("{err}");
+            1
+        }
+    }
+}
+
+fn run_merge_journal_recover(path: &Path) -> i32 {
+    let mut journal = TrainJournal::new(path);
+    match journal.load() {
+        Ok((_, Some(tail))) => {
+            let Ok(valid_bytes) = u64::try_from(tail.valid_bytes) else {
+                eprintln!("invalid byte offset {}", tail.valid_bytes);
+                return 1;
+            };
+            match journal.recover_truncated_tail(valid_bytes) {
+                Ok(()) => {
+                    println!(
+                        "recovered {}: truncated partial line {} at byte {}",
+                        path.display(),
+                        tail.line,
+                        valid_bytes
+                    );
+                    0
+                }
+                Err(err) => {
+                    eprintln!("{err}");
+                    1
+                }
+            }
+        }
+        Ok((_, None)) => {
+            println!("{}: clean (no truncated tail)", path.display());
+            0
+        }
+        Err(err) => {
+            eprintln!("{err}");
+            1
+        }
+    }
+}
+
+fn read_json<T: serde::de::DeserializeOwned>(path: &Path, label: &str) -> Result<T, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|err| format!("failed to read {label} {}: {err}", path.display()))?;
+    serde_json::from_str(&text)
+        .map_err(|err| format!("failed to parse {label} {} as JSON: {err}", path.display()))
+}
+
+fn print_json<T: serde::Serialize>(value: &T) -> i32 {
+    match serde_json::to_string_pretty(value) {
+        Ok(text) => {
+            println!("{text}");
+            0
+        }
+        Err(err) => {
+            eprintln!("failed to serialize JSON output: {err}");
+            1
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1896,6 +2251,143 @@ mod tests {
             attached.auth.to_auth_flags().secretspec_file,
             Some(PathBuf::new())
         );
+        Ok(())
+    }
+
+    #[test]
+    fn merge_cli_parses_all_subcommands_and_global_flags() -> Result<(), clap::Error> {
+        let plan = Cli::try_parse_from([
+            "git-marshal",
+            "merge",
+            "plan",
+            "--facts",
+            "facts.json",
+            "--journal",
+            "journal.jsonl",
+        ])?;
+        assert!(matches!(
+            plan.command,
+            Some(Command::Merge {
+                action: MergeCommand::Plan {
+                    journal: Some(_),
+                    ..
+                }
+            })
+        ));
+
+        let decide = Cli::try_parse_from([
+            "git-marshal",
+            "merge",
+            "decide",
+            "--plan",
+            "plan.json",
+            "--results",
+            "results.json",
+        ])?;
+        assert!(matches!(
+            decide.command,
+            Some(Command::Merge {
+                action: MergeCommand::Decide { .. }
+            })
+        ));
+
+        let conflicts = Cli::try_parse_from([
+            "git-marshal",
+            "merge",
+            "conflicts",
+            "--results",
+            "results.json",
+            "--plan",
+            "plan.json",
+        ])?;
+        assert!(matches!(
+            conflicts.command,
+            Some(Command::Merge {
+                action: MergeCommand::Conflicts { plan: Some(_), .. }
+            })
+        ));
+
+        let test = Cli::try_parse_from([
+            "git-marshal",
+            "-C",
+            "/tmp/workspace",
+            "merge",
+            "test",
+            "--plan",
+            "plan.json",
+            "--test",
+            "cargo test",
+            "--max-tests",
+            "4",
+            "--dry-run",
+            "--secretspec-profile",
+            "custom-merge",
+        ])?;
+        assert_eq!(test.directory, vec![PathBuf::from("/tmp/workspace")]);
+        assert_eq!(
+            test.auth.to_auth_flags().secretspec_profile.as_deref(),
+            Some("custom-merge")
+        );
+        assert!(matches!(
+            test.command,
+            Some(Command::Merge {
+                action: MergeCommand::Test {
+                    max_tests: 4,
+                    dry_run: true,
+                    ..
+                }
+            })
+        ));
+
+        let sync_checkout = Cli::try_parse_from([
+            "git-marshal",
+            "merge",
+            "sync-checkout",
+            "--checkout",
+            "/tmp/repo",
+            "--default-branch",
+            "main",
+        ])?;
+        assert!(matches!(
+            sync_checkout.command,
+            Some(Command::Merge {
+                action: MergeCommand::SyncCheckout { .. }
+            })
+        ));
+
+        let journal_status = Cli::try_parse_from([
+            "git-marshal",
+            "merge",
+            "journal",
+            "status",
+            "--file",
+            "journal.jsonl",
+        ])?;
+        assert!(matches!(
+            journal_status.command,
+            Some(Command::Merge {
+                action: MergeCommand::Journal {
+                    action: MergeJournalCommand::Status { .. }
+                }
+            })
+        ));
+
+        let journal_recover = Cli::try_parse_from([
+            "git-marshal",
+            "merge",
+            "journal",
+            "recover",
+            "--file",
+            "journal.jsonl",
+        ])?;
+        assert!(matches!(
+            journal_recover.command,
+            Some(Command::Merge {
+                action: MergeCommand::Journal {
+                    action: MergeJournalCommand::Recover { .. }
+                }
+            })
+        ));
         Ok(())
     }
 }

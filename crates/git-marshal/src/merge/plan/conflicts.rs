@@ -2,7 +2,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::plan::model::{ConflictEntry, MergePlan, PlanError, PrRef, RepoTestResult, TestResults};
+use crate::merge::plan::model::{
+    ConflictEntry, MergePlan, PlanError, PrRef, RepoTestResult, TestResults,
+};
 
 /// Emits a deterministic JSONL conflict work-file (one compact JSON object per
 /// conflicting pull request, sorted keys, repositories in `results` order then

@@ -1,7 +1,7 @@
 # Working on this repository
 
-This repository is a Cargo workspace with three crates: `git-marshal-core` (library), `git-marshal` (binary), and `git-merge-train` (binary).
-`README.md` describes what each crate provides; `flake.nix` packages both binaries and wires the checks.
+This repository is a Cargo workspace with two crates: `git-marshal-core` (library) and `git-marshal` (binary).
+`README.md` describes what each crate provides; `flake.nix` packages the binary and wires the checks.
 
 ## Layout
 
@@ -13,13 +13,13 @@ This repository is a Cargo workspace with three crates: `git-marshal-core` (libr
   - `src/journal.rs`: pure JSONL parser with truncated-tail recovery, plus the `JournalFile` filesystem edge.
   - `src/forge/mod.rs`: forge domain types, `Forge` effect trait (`&self` reads, `&mut self` acts), and in-memory `FakeForge`.
   - `src/forge/github.rs`: `GitHubForge` implementing `Forge` over `octocrab` REST and `graphql_client` typed GraphQL.
-- **`crates/git-marshal`:** CLI binary for pull request and stack workflows.
+- **`crates/git-marshal`:** CLI binary for pull request, stack, and merge-train workflows.
   - `src/sync/`: pure commit-mirrored PR rendering, `pr-body` SHA-256 footer markers, `comrak` AST fold checking, single-commit policy, drift reporting, and sync planning.
   - `src/body/`: optimistic-concurrency `edit-body` (`git merge-file` fallback) and pure PreToolUse `guard` shell analyzer.
+  - `src/merge/`: multi-repository merge-train planner, gate evaluator, combined throwaway-branch tester, conflict work-file emitter, resumable JSONL journal, and landing executor.
   - `src/git.rs`: read-only `gix` repository discovery and commit-range reader.
   - `src/prepare_commit_msg.rs`: thin env/transcript edge for `git-marshal prepare-commit-msg`.
-  - `src/cli.rs`: `clap` subcommands (`render`, `sync`, `check`, `edit-body`, `guard`, `prepare-commit-msg`).
-- **`crates/git-merge-train`:** CLI binary for multi-repository merge trains.
+  - `src/cli.rs`: `clap` subcommands (`render`, `sync`, `check`, `edit-body`, `rewrite`, `close`, `status`, `watch`, `activity`, `stack`, `merge`, `guard`, `auth`, `config`, `prepare-commit-msg`).
 - **`skills-devshell/`:** isolated sub-flake invoked at runtime by the root dev shell to reconcile `.agents/skills/` without adding skill source inputs to the root `flake.lock`.
 
 ## Style
@@ -37,7 +37,7 @@ Stage new files before running Nix checks, because Nix evaluates only tracked fi
 
 - `nix fmt`: formats Nix (`nixfmt`) and Rust (`rustfmt`) via `treefmt-nix`.
 - `cargo test --workspace` and `cargo clippy --all-targets -- --deny warnings`.
-- `nix flake check`: builds both binaries, verifies `--version` via `testers.testVersion`, and runs `crate-tests`, `crate-clippy`, and `formatting`.
+- `nix flake check`: builds the binary, verifies `--version` via `testers.testVersion`, and runs `crate-tests`, `crate-clippy`, and `formatting`.
 
 ## Dev shell
 

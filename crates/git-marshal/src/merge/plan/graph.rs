@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::plan::model::{
+use crate::merge::plan::model::{
     Edge, EdgeSource, EdgeTarget, FactsDocument, PlanError, PrFacts, PrRef, PrState, RepoFacts,
     Unit, UnitKind,
 };

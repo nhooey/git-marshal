@@ -1,6 +1,6 @@
 [package]
 name = "git-marshal-core"
-description = "Pure functional core and GitHub forge boundary for git-marshal and git-merge-train"
+description = "Pure functional core and GitHub forge boundary for git-marshal"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

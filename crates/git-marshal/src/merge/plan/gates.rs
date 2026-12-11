@@ -5,9 +5,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use git_marshal_core::commit::{CommitLintPolicy, CommitViolation, lint_commit_message};
 
-use crate::journal::TrainJournalState;
-use crate::plan::graph::ResolvedGraph;
-use crate::plan::model::{
+use crate::merge::journal::TrainJournalState;
+use crate::merge::plan::graph::ResolvedGraph;
+use crate::merge::plan::model::{
     CheckStatus, Edge, EdgeSource, EdgeTarget, FactsDocument, GateName, GateResult, GateRow,
     MergePlan, Mergeable, MessageOffence, PlanError, PlannedPr, PlannedRepo, PrFacts, PrOutcome,
     PrRef, PrState, RepoFacts, RepoTestResult, RepoTestStatus, TestResults, Unit, UnlistedPr,
