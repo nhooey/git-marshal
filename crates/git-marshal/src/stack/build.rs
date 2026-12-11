@@ -568,9 +568,7 @@ impl StackWorktreeEdge for GitStackWorktreeEdge {
     }
 
     fn run_test_command(&self, command: &str) -> Result<bool, StackBuildError> {
-        let status = Command::new("sh")
-            .current_dir(&self.worktree_dir)
-            .args(["-c", command])
+        let status = crate::resource_gate::build_test_command(command, &self.worktree_dir, None)
             .status()
             .map_err(|err| StackBuildError::HookSpawn(err.to_string()))?;
         Ok(status.success())
