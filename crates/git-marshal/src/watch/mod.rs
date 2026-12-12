@@ -208,6 +208,38 @@ impl RetryPolicy {
     }
 }
 
+/// Process exit code returned by `git-marshal watch` on timeout (matching GNU `timeout`).
+pub const WATCH_TIMEOUT_EXIT_CODE: i32 = 124;
+
+/// Reason the watch loop stopped without a fatal forge error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WatchStopReason {
+    /// All watched pull requests reached a terminal state (`Merged` or `Closed`).
+    AllTerminal,
+    /// Stopped at the end of the first poll cycle that emitted an event (`--exit-on-event`).
+    EventEmitted,
+    /// Stopped because `--timeout` or `--max-polls` elapsed while pull requests remained open.
+    TimedOut,
+}
+
+/// Final snapshots and stop reason returned by a completed watch loop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WatchOutcome {
+    pub snapshots: BTreeMap<WatchTarget, WatchSnapshot>,
+    pub stop_reason: WatchStopReason,
+}
+
+impl WatchOutcome {
+    /// Maps the watch outcome to a POSIX process exit code.
+    #[must_use]
+    pub const fn exit_code(&self) -> i32 {
+        match self.stop_reason {
+            WatchStopReason::AllTerminal | WatchStopReason::EventEmitted => 0,
+            WatchStopReason::TimedOut => WATCH_TIMEOUT_EXIT_CODE,
+        }
+    }
+}
+
 /// Configuration for polling one or more pull requests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WatchOptions {
@@ -217,10 +249,14 @@ pub struct WatchOptions {
     /// Implies `quiet_initial` so initial arming suppresses non-terminal baseline state
     /// while already-terminal PRs still emit and exit immediately.
     pub exit_on_event: bool,
-    /// Maximum number of poll cycles to run.
-    pub max_polls: usize,
+    /// Maximum number of poll cycles to run (`None` for unbounded).
+    pub max_polls: Option<usize>,
     /// Seconds to sleep between poll cycles.
     pub interval_secs: u64,
+    /// Maximum wall-clock seconds to wait before timing out (`None` for unbounded).
+    pub timeout_secs: Option<u64>,
+    /// Emit full underlying error details (including backtraces) on transient poll warnings.
+    pub verbose: bool,
 }
 
 /// Immutable snapshot of a pull request's watchable fields.
@@ -400,7 +436,8 @@ pub fn format_targeted_event_line(
     }
 }
 
-/// Polls one or more pull requests on `forge` up to `options.max_polls` cycles.
+/// Polls one or more pull requests on `forge` until all targets are terminal,
+/// `--exit-on-event` triggers, or `--max-polls` / `--timeout` expires.
 ///
 /// - Deduplicates `targets` while preserving first-seen order.
 /// - Removes each pull request from active polling once it reaches `Merged` or
@@ -410,7 +447,8 @@ pub fn format_targeted_event_line(
 ///   already-terminal states) and exits cleanly at the end of the first poll
 ///   cycle that emits one or more events.
 /// - Retries transient poll errors with [`RetryPolicy::default`] bounded
-///   backoff, logging a concise warning to `stderr` for each retry, while
+///   backoff, logging a concise single-line warning to `stderr` for each retry
+///   (or the full error with backtrace when `options.verbose` is `true`), while
 ///   failing fast on permanent errors or after repeated consecutive failures.
 ///
 /// # Errors
@@ -422,12 +460,13 @@ pub fn poll_pull_requests<F, E>(
     targets: &[WatchTarget],
     options: WatchOptions,
     on_event: E,
-) -> Result<BTreeMap<WatchTarget, WatchSnapshot>, ForgeError>
+) -> Result<WatchOutcome, ForgeError>
 where
     F: Forge,
     E: FnMut(&WatchTarget, &WatchEvent),
 {
-    poll_pull_requests_with_hooks(
+    let started = std::time::Instant::now();
+    poll_pull_requests_with_clock(
         forge,
         targets,
         options,
@@ -435,11 +474,13 @@ where
         on_event,
         |warning| eprintln!("{warning}"),
         std::thread::sleep,
+        || started.elapsed(),
     )
 }
 
 /// Polls one or more pull requests with injectable retry policy, warning sink,
-/// and sleep hook for deterministic testing.
+/// and sleep hook for deterministic testing using virtual elapsed time that
+/// advances on each `sleep` call.
 ///
 /// # Errors
 ///
@@ -450,20 +491,71 @@ pub fn poll_pull_requests_with_hooks<F, E, W, S>(
     targets: &[WatchTarget],
     options: WatchOptions,
     retry_policy: RetryPolicy,
-    mut on_event: E,
-    mut on_warning: W,
+    on_event: E,
+    on_warning: W,
     mut sleep: S,
-) -> Result<BTreeMap<WatchTarget, WatchSnapshot>, ForgeError>
+) -> Result<WatchOutcome, ForgeError>
 where
     F: Forge,
     E: FnMut(&WatchTarget, &WatchEvent),
     W: FnMut(&str),
     S: FnMut(Duration),
 {
-    if targets.is_empty() || options.max_polls == 0 {
-        return Ok(BTreeMap::new());
+    let elapsed = std::cell::Cell::new(Duration::ZERO);
+    poll_pull_requests_with_clock(
+        forge,
+        targets,
+        options,
+        retry_policy,
+        on_event,
+        on_warning,
+        |delay| {
+            elapsed.set(elapsed.get().saturating_add(delay));
+            sleep(delay);
+        },
+        || elapsed.get(),
+    )
+}
+
+/// Polls one or more pull requests with injectable retry policy, warning sink,
+/// sleep hook, and elapsed-time clock.
+///
+/// # Errors
+///
+/// Returns [`ForgeError`] on permanent read failure or after exceeding
+/// `retry_policy.max_consecutive_errors` consecutive transient failures.
+#[allow(clippy::too_many_arguments)]
+pub fn poll_pull_requests_with_clock<F, E, W, S, C>(
+    forge: &F,
+    targets: &[WatchTarget],
+    options: WatchOptions,
+    retry_policy: RetryPolicy,
+    mut on_event: E,
+    mut on_warning: W,
+    mut sleep: S,
+    mut elapsed: C,
+) -> Result<WatchOutcome, ForgeError>
+where
+    F: Forge,
+    E: FnMut(&WatchTarget, &WatchEvent),
+    W: FnMut(&str),
+    S: FnMut(Duration),
+    C: FnMut() -> Duration,
+{
+    if targets.is_empty() {
+        return Ok(WatchOutcome {
+            snapshots: BTreeMap::new(),
+            stop_reason: WatchStopReason::AllTerminal,
+        });
+    }
+    if options.max_polls == Some(0) {
+        return Ok(WatchOutcome {
+            snapshots: BTreeMap::new(),
+            stop_reason: WatchStopReason::TimedOut,
+        });
     }
 
+    let timeout = options.timeout_secs.map(Duration::from_secs);
     let mut seen = BTreeSet::new();
     let mut active: Vec<WatchTarget> = targets
         .iter()
@@ -472,24 +564,57 @@ where
         .collect();
     let mut snapshots: BTreeMap<WatchTarget, WatchSnapshot> = BTreeMap::new();
     let mut consecutive_errors: usize = 0;
+    let mut poll_index: usize = 0;
 
-    for poll_index in 0..options.max_polls {
+    loop {
+        if let Some(limit) = options.max_polls
+            && poll_index >= limit
+        {
+            return Ok(WatchOutcome {
+                snapshots,
+                stop_reason: WatchStopReason::TimedOut,
+            });
+        }
+        if let Some(limit) = timeout
+            && elapsed() >= limit
+        {
+            return Ok(WatchOutcome {
+                snapshots,
+                stop_reason: WatchStopReason::TimedOut,
+            });
+        }
+
         if poll_index > 0 && options.interval_secs > 0 {
-            sleep(Duration::from_secs(options.interval_secs));
+            let requested = Duration::from_secs(options.interval_secs);
+            if !sleep_within_timeout(requested, timeout, &mut sleep, &mut elapsed) {
+                return Ok(WatchOutcome {
+                    snapshots,
+                    stop_reason: WatchStopReason::TimedOut,
+                });
+            }
         }
 
         let mut emitted_any = false;
         let mut still_active = Vec::with_capacity(active.len());
 
         for target in active {
-            let pr = fetch_with_retry(
+            let fetched = fetch_with_retry(
                 forge,
                 &target,
                 retry_policy,
+                options.verbose,
+                timeout,
                 &mut consecutive_errors,
                 &mut on_warning,
                 &mut sleep,
+                &mut elapsed,
             )?;
+            let Some(pr) = fetched else {
+                return Ok(WatchOutcome {
+                    snapshots,
+                    stop_reason: WatchStopReason::TimedOut,
+                });
+            };
             let next = WatchSnapshot::from_pr(&pr);
             let prev = snapshots.get(&target);
             let quiet = poll_index == 0 && (options.quiet_initial || options.exit_on_event);
@@ -510,33 +635,74 @@ where
         }
 
         active = still_active;
+        poll_index += 1;
 
-        if active.is_empty() || (options.exit_on_event && emitted_any) {
-            break;
+        if active.is_empty() {
+            return Ok(WatchOutcome {
+                snapshots,
+                stop_reason: WatchStopReason::AllTerminal,
+            });
+        }
+        if options.exit_on_event && emitted_any {
+            return Ok(WatchOutcome {
+                snapshots,
+                stop_reason: WatchStopReason::EventEmitted,
+            });
         }
     }
-
-    Ok(snapshots)
 }
 
-fn fetch_with_retry<F, W, S>(
+fn sleep_within_timeout<S, C>(
+    requested: Duration,
+    timeout: Option<Duration>,
+    sleep: &mut S,
+    elapsed: &mut C,
+) -> bool
+where
+    S: FnMut(Duration),
+    C: FnMut() -> Duration,
+{
+    if let Some(limit) = timeout {
+        let remaining = limit.saturating_sub(elapsed());
+        if remaining.is_zero() {
+            return false;
+        }
+        let actual = requested.min(remaining);
+        if !actual.is_zero() {
+            sleep(actual);
+        }
+        elapsed() < limit
+    } else {
+        if !requested.is_zero() {
+            sleep(requested);
+        }
+        true
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fetch_with_retry<F, W, S, C>(
     forge: &F,
     target: &WatchTarget,
     retry_policy: RetryPolicy,
+    verbose: bool,
+    timeout: Option<Duration>,
     consecutive_errors: &mut usize,
     on_warning: &mut W,
     sleep: &mut S,
-) -> Result<PullRequest, ForgeError>
+    elapsed: &mut C,
+) -> Result<Option<PullRequest>, ForgeError>
 where
     F: Forge,
     W: FnMut(&str),
     S: FnMut(Duration),
+    C: FnMut() -> Duration,
 {
     loop {
         match forge.get_pull_request(&target.repo, target.number) {
             Ok(pr) => {
                 *consecutive_errors = 0;
-                return Ok(pr);
+                return Ok(Some(pr));
             }
             Err(err) => {
                 if !err.is_transient() {
@@ -553,25 +719,80 @@ where
                     retry_policy.max_consecutive_errors,
                     delay,
                     &err,
+                    verbose,
                 );
                 on_warning(&warning);
-                if !delay.is_zero() {
-                    sleep(delay);
+                if !sleep_within_timeout(delay, timeout, sleep, elapsed) {
+                    return Ok(None);
                 }
             }
         }
     }
 }
 
-fn format_transient_error_warning(
+/// Condenses a potentially multi-line error (such as an `octocrab` error with
+/// an embedded stack backtrace) into a single concise line.
+#[must_use]
+pub fn summarize_error_single_line(raw: &str) -> String {
+    let mut parts = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("backtrace:")
+            || lower.starts_with("stack backtrace:")
+            || is_backtrace_frame(trimmed)
+        {
+            break;
+        }
+        if let Some(before_bt) = strip_inline_backtrace(trimmed) {
+            if !before_bt.is_empty() {
+                parts.push(before_bt);
+            }
+            break;
+        }
+        parts.push(trimmed);
+    }
+    if parts.is_empty() {
+        raw.trim().replace(['\r', '\n'], " ")
+    } else {
+        parts.join(" ")
+    }
+}
+
+fn is_backtrace_frame(trimmed: &str) -> bool {
+    let Some((prefix, _)) = trimmed.split_once(':') else {
+        return false;
+    };
+    !prefix.is_empty() && prefix.chars().all(|ch| ch.is_ascii_digit())
+}
+
+fn strip_inline_backtrace(trimmed: &str) -> Option<&str> {
+    let lower = trimmed.to_ascii_lowercase();
+    let idx = lower.find(" backtrace:")?;
+    Some(trimmed[..idx].trim_end())
+}
+
+/// Formats a transient poll retry warning. When `verbose` is `false`, strips
+/// embedded backtraces and collapses the error into a single line.
+#[must_use]
+pub fn format_transient_error_warning(
     target: &WatchTarget,
     attempt: usize,
     max_retries: usize,
     delay: Duration,
     err: &ForgeError,
+    verbose: bool,
 ) -> String {
+    let detail = if verbose {
+        err.to_string()
+    } else {
+        summarize_error_single_line(&err.to_string())
+    };
     format!(
-        "warning: transient poll error for {target} (retry {attempt}/{max_retries} in {}s): {err}",
+        "warning: transient poll error for {target} (retry {attempt}/{max_retries} in {}s): {detail}",
         delay.as_secs()
     )
 }
@@ -603,16 +824,19 @@ where
     let options = WatchOptions {
         quiet_initial,
         exit_on_event: false,
-        max_polls: max_polls.max(1),
+        max_polls: Some(max_polls.max(1)),
         interval_secs,
+        timeout_secs: None,
+        verbose: false,
     };
-    let mut snapshots = poll_pull_requests(
+    let mut outcome = poll_pull_requests(
         forge,
         std::slice::from_ref(&target),
         options,
         |_target, event| on_event(event),
     )?;
-    snapshots
+    outcome
+        .snapshots
         .remove(&target)
         .ok_or_else(|| ForgeError::NotFound {
             repo: repo.clone(),
@@ -978,17 +1202,22 @@ mod tests {
         ]);
 
         let mut emitted = Vec::new();
-        let snapshots = poll_pull_requests(
+        let outcome = poll_pull_requests(
             &forge,
             &[pr_a.clone(), pr_b.clone()],
             WatchOptions {
                 quiet_initial: true,
                 exit_on_event: false,
-                max_polls: 10,
+                max_polls: Some(10),
                 interval_secs: 0,
+                timeout_secs: None,
+                verbose: false,
             },
             |target, event| emitted.push((target.clone(), event.clone())),
         )?;
+        assert_eq!(outcome.stop_reason, WatchStopReason::AllTerminal);
+        assert_eq!(outcome.exit_code(), 0);
+        let snapshots = outcome.snapshots;
 
         // Poll 1: A (open), B (open) -> quiet_initial suppresses baseline.
         // Poll 2: A (merged -> dropped), B (check success -> remains active).
@@ -1074,17 +1303,21 @@ mod tests {
         ]);
 
         let mut emitted = Vec::new();
-        poll_pull_requests(
+        let outcome = poll_pull_requests(
             &forge,
             &[pr_a.clone(), pr_b.clone()],
             WatchOptions {
                 quiet_initial: true,
                 exit_on_event: true,
-                max_polls: 10,
+                max_polls: Some(10),
                 interval_secs: 0,
+                timeout_secs: None,
+                verbose: false,
             },
             |target, event| emitted.push((target.clone(), event.clone())),
         )?;
+        assert_eq!(outcome.stop_reason, WatchStopReason::EventEmitted);
+        assert_eq!(outcome.exit_code(), 0);
 
         // Poll 1: quiet baseline (no events -> keep polling).
         // Poll 2: no changes (no events -> keep polling).
@@ -1129,17 +1362,21 @@ mod tests {
         ]);
 
         let mut emitted = Vec::new();
-        poll_pull_requests(
+        let outcome = poll_pull_requests(
             &forge,
             &[pr_a.clone(), pr_b],
             WatchOptions {
                 quiet_initial: true,
                 exit_on_event: true,
-                max_polls: 10,
+                max_polls: Some(10),
                 interval_secs: 0,
+                timeout_secs: None,
+                verbose: false,
             },
             |target, event| emitted.push((target.clone(), event.clone())),
         )?;
+        assert_eq!(outcome.stop_reason, WatchStopReason::EventEmitted);
+        assert_eq!(outcome.exit_code(), 0);
 
         // Only poll 1 ran: PR A was already Merged so it emitted StateChanged and exited.
         assert_eq!(forge.polled_targets().len(), 2);
@@ -1170,17 +1407,20 @@ mod tests {
         )]);
 
         let mut emitted_open = Vec::new();
-        poll_pull_requests(
+        let outcome_open = poll_pull_requests(
             &forge_open,
             std::slice::from_ref(&pr_open),
             WatchOptions {
                 quiet_initial: false,
                 exit_on_event: true,
-                max_polls: 10,
+                max_polls: Some(10),
                 interval_secs: 0,
+                timeout_secs: None,
+                verbose: false,
             },
             |target, event| emitted_open.push((target.clone(), event.clone())),
         )?;
+        assert_eq!(outcome_open.stop_reason, WatchStopReason::EventEmitted);
 
         // Poll 1 suppresses baseline Open; poll 2 has no change; poll 3 sees check success and exits.
         assert_eq!(forge_open.polled_targets().len(), 3);
@@ -1204,17 +1444,20 @@ mod tests {
             )]);
 
             let mut emitted_done = Vec::new();
-            poll_pull_requests(
+            let outcome_done = poll_pull_requests(
                 &forge_done,
                 std::slice::from_ref(&pr_done),
                 WatchOptions {
                     quiet_initial: false,
                     exit_on_event: true,
-                    max_polls: 10,
+                    max_polls: Some(10),
                     interval_secs: 0,
+                    timeout_secs: None,
+                    verbose: false,
                 },
                 |target, event| emitted_done.push((target.clone(), event.clone())),
             )?;
+            assert_eq!(outcome_done.stop_reason, WatchStopReason::AllTerminal);
 
             assert_eq!(forge_done.polled_targets().len(), 1);
             assert_eq!(
@@ -1341,14 +1584,16 @@ mod tests {
         let mut warnings = Vec::new();
         let mut sleeps = Vec::new();
 
-        let snapshots = poll_pull_requests_with_hooks(
+        let outcome = poll_pull_requests_with_hooks(
             &forge,
             std::slice::from_ref(&target),
             WatchOptions {
                 quiet_initial: true,
                 exit_on_event: false,
-                max_polls: 5,
+                max_polls: Some(5),
                 interval_secs: 30,
+                timeout_secs: None,
+                verbose: false,
             },
             RetryPolicy {
                 max_consecutive_errors: 3,
@@ -1359,6 +1604,7 @@ mod tests {
             |warning| warnings.push(warning.to_owned()),
             |delay| sleeps.push(delay),
         )?;
+        let snapshots = outcome.snapshots;
 
         assert_eq!(forge.call_count(), 4);
         assert_eq!(
@@ -1422,14 +1668,16 @@ mod tests {
         let mut warnings = Vec::new();
         let mut sleeps = Vec::new();
 
-        let snapshots = poll_pull_requests_with_hooks(
+        let outcome = poll_pull_requests_with_hooks(
             &forge,
             std::slice::from_ref(&target),
             WatchOptions {
                 quiet_initial: true,
                 exit_on_event: true,
-                max_polls: 5,
+                max_polls: Some(5),
                 interval_secs: 0,
+                timeout_secs: None,
+                verbose: false,
             },
             RetryPolicy {
                 max_consecutive_errors: 1,
@@ -1440,6 +1688,7 @@ mod tests {
             |warning| warnings.push(warning.to_owned()),
             |delay| sleeps.push(delay),
         )?;
+        let snapshots = outcome.snapshots;
 
         assert_eq!(forge.call_count(), 4);
         assert_eq!(
@@ -1495,8 +1744,10 @@ mod tests {
             WatchOptions {
                 quiet_initial: true,
                 exit_on_event: false,
-                max_polls: 5,
+                max_polls: Some(5),
                 interval_secs: 0,
+                timeout_secs: None,
+                verbose: false,
             },
             RetryPolicy {
                 max_consecutive_errors: 3,
@@ -1548,8 +1799,10 @@ mod tests {
                 WatchOptions {
                     quiet_initial: true,
                     exit_on_event: false,
-                    max_polls: 5,
+                    max_polls: Some(5),
                     interval_secs: 0,
+                    timeout_secs: None,
+                    verbose: false,
                 },
                 RetryPolicy::default(),
                 |_target, _event| {},
@@ -1562,6 +1815,200 @@ mod tests {
             assert!(warnings.is_empty());
             assert!(sleeps.is_empty());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn transient_poll_warning_is_single_line_by_default_and_full_when_verbose() -> TestResult {
+        let target = parse_watch_target("octocat/alpha#42", None)?;
+        let raw_octocrab = concat!(
+            "Http Error: error sending request for url (https://api.github.com/graphql)\n",
+            "Backtrace:\n",
+            "   0: octocrab::error::HttpSnafu::build\n",
+            "             at /nix/store/src/octocrab/src/error.rs:123\n",
+            "   1: tokio::runtime::park::CachedParkThread::block_on\n",
+        );
+
+        let forge_quiet = FaultyForge::new(vec![
+            Err(ForgeError::Api(raw_octocrab.to_owned())),
+            Ok(make_pr(
+                &target,
+                PullRequestState::Merged,
+                CheckConclusion::Success,
+            )),
+        ]);
+        let mut quiet_warnings = Vec::new();
+        let quiet_outcome = poll_pull_requests_with_hooks(
+            &forge_quiet,
+            std::slice::from_ref(&target),
+            WatchOptions {
+                quiet_initial: true,
+                exit_on_event: false,
+                max_polls: Some(5),
+                interval_secs: 0,
+                timeout_secs: None,
+                verbose: false,
+            },
+            RetryPolicy {
+                max_consecutive_errors: 2,
+                initial_backoff_secs: 1,
+                max_backoff_secs: 5,
+            },
+            |_target, _event| {},
+            |warning| quiet_warnings.push(warning.to_owned()),
+            |_delay| {},
+        )?;
+        assert_eq!(quiet_outcome.stop_reason, WatchStopReason::AllTerminal);
+        assert_eq!(quiet_warnings.len(), 1);
+        assert!(
+            !quiet_warnings[0].contains('\n'),
+            "default warning must be a single line, got: {:?}",
+            quiet_warnings[0]
+        );
+        assert!(quiet_warnings[0].contains("Http Error: error sending request"));
+        assert!(!quiet_warnings[0].contains("Backtrace:"));
+        assert!(!quiet_warnings[0].contains("HttpSnafu::build"));
+
+        let forge_verbose = FaultyForge::new(vec![
+            Err(ForgeError::Api(raw_octocrab.to_owned())),
+            Ok(make_pr(
+                &target,
+                PullRequestState::Merged,
+                CheckConclusion::Success,
+            )),
+        ]);
+        let mut verbose_warnings = Vec::new();
+        let verbose_outcome = poll_pull_requests_with_hooks(
+            &forge_verbose,
+            std::slice::from_ref(&target),
+            WatchOptions {
+                quiet_initial: true,
+                exit_on_event: false,
+                max_polls: Some(5),
+                interval_secs: 0,
+                timeout_secs: None,
+                verbose: true,
+            },
+            RetryPolicy {
+                max_consecutive_errors: 2,
+                initial_backoff_secs: 1,
+                max_backoff_secs: 5,
+            },
+            |_target, _event| {},
+            |warning| verbose_warnings.push(warning.to_owned()),
+            |_delay| {},
+        )?;
+        assert_eq!(verbose_outcome.stop_reason, WatchStopReason::AllTerminal);
+        assert_eq!(verbose_warnings.len(), 1);
+        assert!(verbose_warnings[0].contains("Backtrace:"));
+        assert!(verbose_warnings[0].contains("HttpSnafu::build"));
+        Ok(())
+    }
+
+    #[test]
+    fn poll_returns_timeout_exit_code_124_when_max_polls_or_timeout_expires() -> TestResult {
+        let target = parse_watch_target("octocat/alpha#77", None)?;
+
+        // Case 1: max_polls exhausted while PR stays Open -> exit code 124.
+        let forge_max_polls = SequenceForge::new([(
+            target.clone(),
+            vec![make_pr(
+                &target,
+                PullRequestState::Open,
+                CheckConclusion::Pending,
+            )],
+        )]);
+        let max_polls_outcome = poll_pull_requests_with_hooks(
+            &forge_max_polls,
+            std::slice::from_ref(&target),
+            WatchOptions {
+                quiet_initial: true,
+                exit_on_event: false,
+                max_polls: Some(3),
+                interval_secs: 10,
+                timeout_secs: None,
+                verbose: false,
+            },
+            RetryPolicy::default(),
+            |_target, _event| {},
+            |_warning| {},
+            |_delay| {},
+        )?;
+        assert_eq!(max_polls_outcome.stop_reason, WatchStopReason::TimedOut);
+        assert_eq!(max_polls_outcome.exit_code(), WATCH_TIMEOUT_EXIT_CODE);
+        assert_eq!(WATCH_TIMEOUT_EXIT_CODE, 124);
+        assert_eq!(forge_max_polls.polled_targets().len(), 3);
+
+        // Case 2: wall-clock timeout expires before PR reaches terminal state -> exit code 124.
+        let forge_timeout = SequenceForge::new([(
+            target.clone(),
+            vec![make_pr(
+                &target,
+                PullRequestState::Open,
+                CheckConclusion::Pending,
+            )],
+        )]);
+        let mut sleeps = Vec::new();
+        let timeout_outcome = poll_pull_requests_with_hooks(
+            &forge_timeout,
+            std::slice::from_ref(&target),
+            WatchOptions {
+                quiet_initial: true,
+                exit_on_event: false,
+                max_polls: None,
+                interval_secs: 30,
+                timeout_secs: Some(45),
+                verbose: false,
+            },
+            RetryPolicy::default(),
+            |_target, _event| {},
+            |_warning| {},
+            |delay| sleeps.push(delay),
+        )?;
+        assert_eq!(timeout_outcome.stop_reason, WatchStopReason::TimedOut);
+        assert_eq!(timeout_outcome.exit_code(), 124);
+        // Poll 0 at t=0, sleep 30s -> Poll 1 at t=30, sleep capped to remaining 15s -> timeout at t=45.
+        assert_eq!(forge_timeout.polled_targets().len(), 2);
+        assert_eq!(
+            sleeps,
+            vec![Duration::from_secs(30), Duration::from_secs(15)]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn unbounded_wait_polls_beyond_default_limit_until_terminal() -> TestResult {
+        let target = parse_watch_target("octocat/alpha#88", None)?;
+        let mut states: Vec<PullRequest> = (0..75)
+            .map(|_| make_pr(&target, PullRequestState::Open, CheckConclusion::Pending))
+            .collect();
+        states.push(make_pr(
+            &target,
+            PullRequestState::Merged,
+            CheckConclusion::Success,
+        ));
+        let forge = SequenceForge::new([(target.clone(), states)]);
+
+        let outcome = poll_pull_requests_with_hooks(
+            &forge,
+            std::slice::from_ref(&target),
+            WatchOptions {
+                quiet_initial: true,
+                exit_on_event: false,
+                max_polls: None,
+                interval_secs: 1,
+                timeout_secs: None,
+                verbose: false,
+            },
+            RetryPolicy::default(),
+            |_target, _event| {},
+            |_warning| {},
+            |_delay| {},
+        )?;
+
+        assert_eq!(outcome.stop_reason, WatchStopReason::AllTerminal);
+        assert_eq!(outcome.exit_code(), 0);
+        assert_eq!(forge.polled_targets().len(), 76);
         Ok(())
     }
 }

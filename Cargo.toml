@@ -53,3 +53,4 @@ tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["rt", "macros"] }
 toml = { version = "0.8", default-features = false, features = ["parse"] }
+yaml-rust2 = "0.10"

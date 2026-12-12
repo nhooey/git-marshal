@@ -63,7 +63,10 @@
             src = lib.cleanSourceWith {
               src = ./.;
               filter =
-                path: type: (craneLib.filterCargoSources path type) || (lib.hasInfix "/tests/fixtures/" path);
+                path: type:
+                (craneLib.filterCargoSources path type)
+                || (lib.hasInfix "/tests/fixtures/" path)
+                || (lib.hasSuffix ".yaml" path);
             };
             strictDeps = true;
           };
