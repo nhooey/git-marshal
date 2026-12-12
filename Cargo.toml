@@ -29,6 +29,11 @@ clap = { version = "4", default-features = false, features = [
   "usage",
   "error-context",
 ] }
+cli-auth-octocrab = { git = "https://github.com/nhooey/cli-plugins.git", rev = "b8ffa636dbb56dbc5310b3fee96032c690c52a1d" }
+cli-auth-traits = { git = "https://github.com/nhooey/cli-plugins.git", rev = "b8ffa636dbb56dbc5310b3fee96032c690c52a1d" }
+cli-plugin-config = { git = "https://github.com/nhooey/cli-plugins.git", rev = "b8ffa636dbb56dbc5310b3fee96032c690c52a1d" }
+cli-plugin-env = { git = "https://github.com/nhooey/cli-plugins.git", rev = "b8ffa636dbb56dbc5310b3fee96032c690c52a1d" }
+cli-plugin-secretspec = { git = "https://github.com/nhooey/cli-plugins.git", rev = "b8ffa636dbb56dbc5310b3fee96032c690c52a1d" }
 comrak = { version = "0.39", default-features = false }
 git-marshal-core = { path = "crates/git-marshal-core" }
 gix = { version = "0.90", default-features = false, features = [
@@ -46,11 +51,11 @@ octocrab = { version = "0.44", default-features = false, features = [
   "rustls-webpki-tokio",
   "timeout",
 ] }
+secrecy = "0.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+serde_yaml_ng = "0.10"
 sha2 = "0.11"
 tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["rt", "macros"] }
-toml = { version = "0.8", default-features = false, features = ["parse"] }
-yaml-rust2 = "0.10"

@@ -11,16 +11,21 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+cli-auth-octocrab.workspace = true
+cli-auth-traits.workspace = true
+cli-plugin-config.workspace = true
+cli-plugin-env.workspace = true
+cli-plugin-secretspec.workspace = true
 comrak.workspace = true
 graphql_client.workspace = true
 jiff.workspace = true
 octocrab.workspace = true
+secrecy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+serde_yaml_ng.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
-toml.workspace = true
-yaml-rust2.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

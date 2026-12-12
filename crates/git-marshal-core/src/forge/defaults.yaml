@@ -1,27 +1,31 @@
 # Shipped default configuration for git-marshal.
 # Override any keys in:
 #   - ${XDG_CONFIG_HOME:-~/.config}/git-marshal/config.yaml (user layer)
-#   - <repo-root>/.git-marshal.yaml (project layer)
+#   - <repo-root>/.git-marshal.yaml (project layer; trust-granting keys are rejected)
 
-auth:
+plugins:
+  env:
+    variables:
+      - GH_TOKEN
+      - GITHUB_TOKEN
+    scopes:
+      - standard
+    reject-values:
+      - credentinel-placeholder
   secretspec:
-    # Path to a SecretSpec TOML manifest (supports leading `~/`).
-    # Set to a non-empty path to pin a specific manifest, or "" (unset) to enable
-    # auto-discovery (./secretspec.toml, then ~/.config/secretspec/github.toml).
-    file: ""
-
-    # SecretSpec profile name for standard pull-request operations.
-    # Allowed values: any non-empty profile name declared in the SecretSpec manifest.
-    # Cannot be left empty.
-    profile: default
-
-    # SecretSpec profile name for elevated merge operations in `git-marshal merge`
-    # and `git-marshal auth exec --scope merge`.
-    # Allowed values: any non-empty profile name declared in the SecretSpec manifest.
-    # Cannot be left empty.
-    merge_profile: pull-request-merge
-
-    # Secret key name read from the selected SecretSpec profile.
-    # Allowed values: any non-empty secret key declared under the active profile.
-    # Cannot be left empty.
+    file: null
     secret: GITHUB_TOKEN
+    profiles:
+      standard: default
+      merge: pull-request-merge
+    elevation: get
+
+capabilities:
+  http-transport:
+    - env
+    - secretspec
+  child-credentials:
+    - env
+    - secretspec
+  command-elevator:
+    - secretspec

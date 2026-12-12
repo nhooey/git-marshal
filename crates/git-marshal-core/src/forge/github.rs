@@ -1,11 +1,13 @@
 //! Thin GitHub REST and typed GraphQL edge backed by `octocrab` and
 //! `graphql_client`.
 
+use cli_auth_octocrab::octocrab_from_with_user_agent;
+use cli_auth_traits::{ApiBase, TransportSpec};
 use graphql_client::{QueryBody, Response as GraphQlResponse};
 use jiff::Timestamp;
 use octocrab::Octocrab;
 use octocrab::params::pulls::State as OctocrabUpdateState;
-use octocrab::service::middleware::retry::RetryConfig;
+use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use tokio::runtime::{Builder as RuntimeBuilder, Runtime};
 
@@ -134,6 +136,23 @@ pub struct GitHubForge {
 }
 
 impl GitHubForge {
+    /// Builds a [`GitHubForge`] from a capability-resolved [`TransportSpec`]
+    /// (direct TLS bearer token, anonymous HTTPS, or Unix-socket proxy).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ForgeError::Api`] if the HTTP client or Tokio runtime fails to
+    /// initialize.
+    pub fn from_transport(spec: &TransportSpec) -> Result<Self, ForgeError> {
+        let runtime = RuntimeBuilder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|err| ForgeError::Api(err.to_string()))?;
+        let client = octocrab_from_with_user_agent(spec, "git-marshal", &runtime)
+            .map_err(|err| ForgeError::Api(err.to_string()))?;
+        Ok(Self { client, runtime })
+    }
+
     /// Builds a [`GitHubForge`] authenticated with a personal access or
     /// fine-grained token.
     ///
@@ -142,24 +161,11 @@ impl GitHubForge {
     /// Returns [`ForgeError::Api`] if the HTTP client or Tokio runtime fails to
     /// initialize.
     pub fn from_token(token: impl Into<String>) -> Result<Self, ForgeError> {
-        let runtime = RuntimeBuilder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|err| ForgeError::Api(err.to_string()))?;
-        let client = {
-            let _guard = runtime.enter();
-            // Disable octocrab's built-in retry middleware (`RetryConfig::Simple(3)`):
-            // in octocrab 0.44, `OctoBody::clone` shares a single `Arc<RwLock<BoxBody>>`
-            // without rewinding, so retrying a `POST /graphql` after a stale keep-alive
-            // connection or 5xx replays an empty body and causes GitHub to return
-            // `A query attribute must be specified and must be a string.`.
-            Octocrab::builder()
-                .personal_token(token.into())
-                .add_retry_config(RetryConfig::None)
-                .build()
-                .map_err(map_octocrab_error)?
+        let spec = TransportSpec::DirectBearer {
+            api_base: ApiBase::github_https(),
+            token: SecretString::from(token.into()),
         };
-        Ok(Self { client, runtime })
+        Self::from_transport(&spec)
     }
 
     fn execute_graphql<V, D>(&self, body: &QueryBody<V>) -> Result<D, ForgeError>
