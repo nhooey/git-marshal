@@ -8,7 +8,7 @@ use std::process::Command as ProcessCommand;
 use clap::builder::{OsStringValueParser, TypedValueParser as _};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use git_marshal_core::forge::auth::{
-    AuthFlags, AuthScope, SHIPPED_DEFAULTS_TOML, collect_config_inputs, format_effective_config,
+    AuthFlags, AuthScope, SHIPPED_DEFAULTS_YAML, collect_config_inputs, format_effective_config,
     resolve_effective_config, resolve_github_token,
 };
 use git_marshal_core::forge::github::GitHubForge;
@@ -235,9 +235,17 @@ enum Command {
         #[arg(long, default_value_t = 30)]
         interval: u64,
 
-        /// Maximum number of polls before exiting.
-        #[arg(long, default_value_t = 60)]
-        max_polls: usize,
+        /// Maximum number of polls before exiting with code 124 (defaults to 60 unless --timeout is set).
+        #[arg(long)]
+        max_polls: Option<usize>,
+
+        /// Maximum seconds to wait before exiting with code 124 (pass 0 for an unbounded wait).
+        #[arg(long)]
+        timeout: Option<u64>,
+
+        /// Emit full underlying error details (including backtraces) on transient poll warnings.
+        #[arg(long, short = 'v')]
+        verbose: bool,
     },
 
     /// Show a time-sorted repository activity timeline for one user since a timestamp.
@@ -335,7 +343,7 @@ enum AuthScopeArg {
 enum ConfigCommand {
     /// Print effective configuration with per-key provenance, or shipped defaults with `--defaults`.
     Show {
-        /// Print the shipped defaults.toml file verbatim with doc comments.
+        /// Print the shipped defaults.yaml file verbatim with doc comments.
         #[arg(long)]
         defaults: bool,
     },
@@ -647,6 +655,8 @@ pub fn run() -> i32 {
             exit_on_event,
             interval,
             max_polls,
+            timeout,
+            verbose,
         } => run_watch(
             repo.as_deref(),
             &prs,
@@ -654,6 +664,8 @@ pub fn run() -> i32 {
             exit_on_event,
             interval,
             max_polls,
+            timeout,
+            verbose,
             &auth_flags,
         ),
         Command::Activity {
@@ -1254,13 +1266,38 @@ fn run_status(
     0
 }
 
+const DEFAULT_WATCH_MAX_POLLS: usize = 60;
+
+fn resolve_watch_limits(
+    max_polls: Option<usize>,
+    timeout: Option<u64>,
+) -> (Option<usize>, Option<u64>) {
+    match timeout {
+        None => (max_polls.or(Some(DEFAULT_WATCH_MAX_POLLS)), None),
+        Some(0) => (max_polls, None),
+        Some(secs) => (max_polls, Some(secs)),
+    }
+}
+
+fn rust_backtrace_enabled_from_value(raw: Option<&str>) -> bool {
+    raw.map(str::trim)
+        .is_some_and(|val| !val.is_empty() && val != "0")
+}
+
+fn rust_backtrace_enabled() -> bool {
+    rust_backtrace_enabled_from_value(std::env::var("RUST_BACKTRACE").ok().as_deref())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_watch(
     repo_arg: Option<&str>,
     pr_args: &[String],
     quiet_initial: bool,
     exit_on_event: bool,
     interval: u64,
-    max_polls: usize,
+    max_polls: Option<usize>,
+    timeout: Option<u64>,
+    verbose: bool,
     auth_flags: &AuthFlags,
 ) -> i32 {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
@@ -1291,19 +1328,22 @@ fn run_watch(
         }
     };
 
+    let (effective_max_polls, effective_timeout) = resolve_watch_limits(max_polls, timeout);
     let multi_pr = targets.len() > 1;
     let options = WatchOptions {
         quiet_initial,
         exit_on_event,
-        max_polls,
+        max_polls: effective_max_polls,
         interval_secs: interval,
+        timeout_secs: effective_timeout,
+        verbose: verbose || rust_backtrace_enabled(),
     };
 
     match poll_pull_requests(&forge, &targets, options, |target, event| {
         println!("{}", format_targeted_event_line(target, event, multi_pr));
         let _ = std::io::Write::flush(&mut std::io::stdout());
     }) {
-        Ok(_) => 0,
+        Ok(outcome) => outcome.exit_code(),
         Err(err) => {
             eprintln!("{err}");
             1
@@ -1666,7 +1706,7 @@ fn run_auth_exec(
 
 fn run_config_show(defaults: bool, auth_flags: &AuthFlags) -> i32 {
     if defaults {
-        print!("{SHIPPED_DEFAULTS_TOML}");
+        print!("{SHIPPED_DEFAULTS_YAML}");
         return 0;
     }
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
@@ -2083,7 +2123,9 @@ mod tests {
                 quiet_initial: false,
                 exit_on_event: false,
                 interval: 30,
-                max_polls: 60,
+                max_polls: None,
+                timeout: None,
+                verbose: false,
             }) if prs == &vec!["12".to_owned()]
         ));
 
@@ -2104,6 +2146,9 @@ mod tests {
             "15",
             "--max-polls",
             "10",
+            "--timeout",
+            "0",
+            "--verbose",
         ])?;
         assert!(matches!(
             multi.command,
@@ -2113,7 +2158,9 @@ mod tests {
                 quiet_initial: true,
                 exit_on_event: true,
                 interval: 15,
-                max_polls: 10,
+                max_polls: Some(10),
+                timeout: Some(0),
+                verbose: true,
             }) if repo == "octocat/alpha"
                 && prs == &vec![
                     "12".to_owned(),
@@ -2122,6 +2169,25 @@ mod tests {
                 ]
         ));
         Ok(())
+    }
+
+    #[test]
+    fn watch_limits_and_backtrace_env_resolution() {
+        assert_eq!(resolve_watch_limits(None, None), (Some(60), None));
+        assert_eq!(resolve_watch_limits(Some(10), None), (Some(10), None));
+        assert_eq!(resolve_watch_limits(None, Some(0)), (None, None));
+        assert_eq!(resolve_watch_limits(Some(5), Some(0)), (Some(5), None));
+        assert_eq!(resolve_watch_limits(None, Some(120)), (None, Some(120)));
+        assert_eq!(
+            resolve_watch_limits(Some(10), Some(120)),
+            (Some(10), Some(120))
+        );
+
+        assert!(!rust_backtrace_enabled_from_value(None));
+        assert!(!rust_backtrace_enabled_from_value(Some("")));
+        assert!(!rust_backtrace_enabled_from_value(Some("0")));
+        assert!(rust_backtrace_enabled_from_value(Some("1")));
+        assert!(rust_backtrace_enabled_from_value(Some("full")));
     }
 
     #[test]

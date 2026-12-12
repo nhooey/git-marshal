@@ -905,15 +905,15 @@ mod tests {
             Err(ExecutorError::MissingSecretSpec(_))
         ));
 
-        // Malformed `.git-marshal.toml` must fail fast with `ExecutorError::Auth` even when
+        // Malformed `.git-marshal.yaml` must fail fast with `ExecutorError::Auth` even when
         // `secretspec.toml` exists in the workspace.
         std::fs::write(
             dir.path().join("secretspec.toml"),
             "[profiles.pull-request-merge]\nGITHUB_TOKEN = {}\n",
         )?;
         std::fs::write(
-            dir.path().join(".git-marshal.toml"),
-            "[auth.secretspec]\nunknown_key = \"oops\"\n",
+            dir.path().join(".git-marshal.yaml"),
+            "auth:\n  secretspec:\n    unknown_key: oops\n",
         )?;
         assert!(matches!(
             check_merge_auth_preflight(dir.path(), false, &AuthFlags::default()),

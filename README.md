@@ -37,8 +37,9 @@ Pass `-C <path>` (repeatable, matching `git -C`) to run any subcommand in anothe
 - **`git-marshal check`:** compares the live pull request against the rendered commit range byte for byte without mutating GitHub.
 - **`git-marshal edit-body`:** performs optimistic-concurrency body updates against the live pull request, writing a `git merge-file` three-way merge when the live body diverged from `--base-file`.
 - **`git-marshal merge`:** multi-repository merge-train subcommands (`plan`, `decide`, `conflicts`, `test`, `sync-checkout`, and `journal status`/`recover`) for deterministic planning, combined throwaway-branch testing with bisection, conflict work-file generation, and resumable landing.
+- **`git-marshal watch`:** polls one or more pull requests for check, comment, review-thread, and state changes, emitting concise single-line warnings on transient poll errors by default (`--verbose` or `RUST_BACKTRACE=1` for full details), exiting with code `124` on timeout, and supporting `--timeout 0` for unbounded waits.
 - **`git-marshal auth exec`:** resolves a GitHub token (`--scope standard` or `--scope merge`) and runs a child command with `GITHUB_TOKEN` injected strictly into the child environment (unsetting `GH_TOKEN` on `merge` scope) while forwarding the child exit code.
-- **`git-marshal config show`:** prints effective `[auth.secretspec]` configuration with per-key provenance comments, or the shipped `defaults.toml` verbatim with `--defaults`, without reading credentials or invoking `secretspec`.
+- **`git-marshal config show`:** prints effective `auth.secretspec` configuration with per-key provenance comments, or the shipped `defaults.yaml` verbatim with `--defaults`, without reading credentials or invoking `secretspec`.
 - **`git-marshal guard`:** evaluates PreToolUse hook JSON payloads on stdin to block hand-written `gh pr create --fill`, `gh pr edit --body`/`--title`, `gh api` mutations to `pulls`, and non-default `--base` retargets.
 - **`git-marshal prepare-commit-msg`:** stamps `Assisted-by: <harness>:<model>` into a commit message file from live agent metadata or transcripts (or `GIT_MARSHAL_ATTRIBUTION`), preserving higher-tier trailers on amend and leaving human and merge commits untouched.
 
@@ -49,25 +50,26 @@ Offline commands (`render`, `guard`, `prepare-commit-msg`, `stack build`, `stack
 
 1. **Environment variables:** `GH_TOKEN`, then `GITHUB_TOKEN` for standard operations; elevated merge operations (`git-marshal merge` and `git-marshal auth exec --scope merge`) skip this layer so everyday tokens never bypass merge elevation.
 2. **CLI flags:** `--secretspec-file <path>` (pass `""` to unset an earlier layer back to auto-discovery), `--secretspec-profile <name>`, and `--secretspec-secret <KEY>`.
-3. **Layered configuration:** merged in strict precedence order from shipped defaults (`crates/git-marshal-core/src/forge/defaults.toml`) -> user config (`${XDG_CONFIG_HOME:-~/.config}/git-marshal/config.toml`) -> project config (`<repo-root>/.git-marshal.toml`) -> environment variables (`GIT_MARSHAL_AUTH_SECRETSPEC_FILE`, `GIT_MARSHAL_AUTH_SECRETSPEC_PROFILE`, `GIT_MARSHAL_AUTH_SECRETSPEC_MERGE_PROFILE`, `GIT_MARSHAL_AUTH_SECRETSPEC_SECRET`) -> CLI flags.
+3. **Layered configuration:** merged in strict precedence order from shipped defaults (`crates/git-marshal-core/src/forge/defaults.yaml`) -> user config (`${XDG_CONFIG_HOME:-~/.config}/git-marshal/config.yaml`) -> project config (`<repo-root>/.git-marshal.yaml`) -> environment variables (`GIT_MARSHAL_AUTH_SECRETSPEC_FILE`, `GIT_MARSHAL_AUTH_SECRETSPEC_PROFILE`, `GIT_MARSHAL_AUTH_SECRETSPEC_MERGE_PROFILE`, `GIT_MARSHAL_AUTH_SECRETSPEC_SECRET`) -> CLI flags.
 4. **Auto-discovery:** `./secretspec.toml` in the repository root when it declares the requested secret under the active profile, then `${XDG_CONFIG_HOME:-~/.config}/secretspec/github.toml`.
 
 ### Configuration and inspection
 
-Shipped defaults live in `crates/git-marshal-core/src/forge/defaults.toml`:
+Shipped defaults live in `crates/git-marshal-core/src/forge/defaults.yaml`:
 
-```toml
-[auth.secretspec]
-file = ""
-profile = "default"
-merge_profile = "pull-request-merge"
-secret = "GITHUB_TOKEN"
+```yaml
+auth:
+  secretspec:
+    file: ""
+    profile: default
+    merge_profile: pull-request-merge
+    secret: GITHUB_TOKEN
 ```
 
-User and project TOML files may be sparse or empty, overriding only the keys they set.
-Omitting `file` inherits the value from earlier layers, while setting `file = ""` in a later layer unsets any earlier `file` back to auto-discovery.
+User and project YAML files (`config.yaml` / `.git-marshal.yaml`, accepting either nested `auth.secretspec.*` keys or top-level `secretspec_file`, `secretspec_profile`, `secretspec_merge_profile`, `secretspec_secret`) may be sparse or empty, overriding only the keys they set.
+Omitting `file` inherits the value from earlier layers, while setting `file: ""` (or `secretspec_file: ""` / `null`) in a later layer unsets any earlier `file` back to auto-discovery.
 Unknown sections or keys and empty `profile`, `merge_profile`, or `secret` values fail validation with actionable errors.
-Run `git-marshal config show` to inspect effective values with per-key provenance comments, or pass `--defaults` to print the shipped `defaults.toml` verbatim with comments.
+Run `git-marshal config show` to inspect effective values with per-key provenance comments, or pass `--defaults` to print the shipped `defaults.yaml` verbatim with comments.
 
 ### Profiles, reasons, and `auth exec`
 

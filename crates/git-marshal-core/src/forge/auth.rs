@@ -3,8 +3,8 @@
 //! Resolves a GitHub token across four explicit layers:
 //! 1. Environment variables (`GH_TOKEN`, then `GITHUB_TOKEN`) for standard operations.
 //! 2. CLI flags (`--secretspec-file`, `--secretspec-profile`, `--secretspec-secret`).
-//! 3. TOML configuration (`${XDG_CONFIG_HOME:-~/.config}/git-marshal/config.toml`,
-//!    optionally overridden by `.git-marshal.toml` in the repository root).
+//! 3. YAML configuration (`${XDG_CONFIG_HOME:-~/.config}/git-marshal/config.yaml`,
+//!    optionally overridden by `.git-marshal.yaml` in the repository root).
 //! 4. Auto-discovery (`./secretspec.toml` if it declares the requested secret under
 //!    the requested profile, then `${XDG_CONFIG_HOME:-~/.config}/secretspec/github.toml`).
 //!
@@ -17,10 +17,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use thiserror::Error;
+use yaml_rust2::{Yaml, YamlLoader};
 
 /// Embedded shipped default configuration parsed as the base layer on every
 /// configuration load.
-pub const SHIPPED_DEFAULTS_TOML: &str = include_str!("defaults.toml");
+pub const SHIPPED_DEFAULTS_YAML: &str = include_str!("defaults.yaml");
 
 /// Operation scope controlling whether environment variables may satisfy auth
 /// and which default SecretSpec profile is selected.
@@ -135,8 +136,8 @@ pub struct ConfigInputs {
     pub env: ConfigEnvOverrides,
 }
 
-/// Effective SecretSpec configuration merged across defaults, user TOML,
-/// project TOML, environment variables, and CLI flags, with per-key provenance.
+/// Effective SecretSpec configuration merged across defaults, user config,
+/// project config, environment variables, and CLI flags, with per-key provenance.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EffectiveConfig {
     pub file: SourcedValue<Option<PathBuf>>,
@@ -267,7 +268,13 @@ pub enum AuthError {
     SpawnFailed(String),
 }
 
-const KNOWN_TOP_SECTIONS: &[&str] = &["auth"];
+const KNOWN_YAML_TOP_KEYS: &[&str] = &[
+    "auth",
+    "secretspec_file",
+    "secretspec_merge_profile",
+    "secretspec_profile",
+    "secretspec_secret",
+];
 const KNOWN_AUTH_SECTIONS: &[&str] = &["secretspec"];
 const KNOWN_SECRETSPEC_KEYS: &[&str] = &["file", "merge_profile", "profile", "secret"];
 
@@ -279,20 +286,20 @@ struct ParsedSecretSpecLayer {
     secret: Option<String>,
 }
 
-/// Returns `${XDG_CONFIG_HOME:-~/.config}/git-marshal/config.toml`.
+/// Returns `${XDG_CONFIG_HOME:-~/.config}/git-marshal/config.yaml`.
 #[must_use]
 pub fn user_config_path(
     xdg_config_home: Option<&Path>,
     home_dir: Option<&Path>,
 ) -> Option<PathBuf> {
     config_base_dir(xdg_config_home, home_dir)
-        .map(|base| base.join("git-marshal").join("config.toml"))
+        .map(|base| base.join("git-marshal").join("config.yaml"))
 }
 
-/// Returns `<project_dir>/.git-marshal.toml`.
+/// Returns `<project_dir>/.git-marshal.yaml`.
 #[must_use]
 pub fn project_config_path(project_dir: &Path) -> PathBuf {
-    project_dir.join(".git-marshal.toml")
+    project_dir.join(".git-marshal.yaml")
 }
 
 /// Returns `<project_dir>/secretspec.toml`.
@@ -353,7 +360,7 @@ pub fn abbreviate_home(path: &Path, home_dir: Option<&Path>) -> String {
     path.display().to_string()
 }
 
-/// Parses [`SHIPPED_DEFAULTS_TOML`] as the base [`EffectiveConfig`].
+/// Parses [`SHIPPED_DEFAULTS_YAML`] as the base [`EffectiveConfig`].
 ///
 /// # Errors
 ///
@@ -361,7 +368,7 @@ pub fn abbreviate_home(path: &Path, home_dir: Option<&Path>) -> String {
 /// or omit any required default key.
 pub fn load_shipped_defaults() -> Result<EffectiveConfig, AuthError> {
     let defaults_path = Path::new("<shipped defaults>");
-    let parsed = parse_toml_layer(defaults_path, SHIPPED_DEFAULTS_TOML)?;
+    let parsed = parse_yaml_layer(defaults_path, SHIPPED_DEFAULTS_YAML)?;
 
     let raw_file = parsed.file.ok_or_else(|| AuthError::InvalidConfig {
         path: defaults_path.to_path_buf(),
@@ -415,12 +422,12 @@ pub fn load_shipped_defaults() -> Result<EffectiveConfig, AuthError> {
 }
 
 /// Resolves the [`EffectiveConfig`] by merging layers in strict precedence
-/// order: shipped defaults -> user TOML -> project TOML -> environment
+/// order: shipped defaults -> user YAML -> project YAML -> environment
 /// variables -> CLI flags.
 ///
 /// # Errors
 ///
-/// Returns [`AuthError::InvalidConfig`] if any TOML file has syntax errors,
+/// Returns [`AuthError::InvalidConfig`] if any YAML config file has syntax errors,
 /// unknown sections/keys, wrong value types, or invalid empty values.
 pub fn resolve_effective_config(
     inputs: &ConfigInputs,
@@ -431,7 +438,7 @@ pub fn resolve_effective_config(
 
     let after_user = match &inputs.user_config {
         Some((path, text)) => {
-            let layer = parse_toml_layer(path, text)?;
+            let layer = parse_yaml_layer(path, text)?;
             apply_parsed_layer(
                 base,
                 &layer,
@@ -445,7 +452,7 @@ pub fn resolve_effective_config(
 
     let after_project = match &inputs.project_config {
         Some((path, text)) => {
-            let layer = parse_toml_layer(path, text)?;
+            let layer = parse_yaml_layer(path, text)?;
             apply_parsed_layer(
                 after_user,
                 &layer,
@@ -461,76 +468,184 @@ pub fn resolve_effective_config(
     apply_cli_layer(after_env, flags, home_dir)
 }
 
-fn parse_toml_layer(path: &Path, text: &str) -> Result<ParsedSecretSpecLayer, AuthError> {
-    let table: toml::Table = toml::from_str(text).map_err(|err| AuthError::InvalidConfig {
+fn parse_yaml_layer(path: &Path, text: &str) -> Result<ParsedSecretSpecLayer, AuthError> {
+    let docs = YamlLoader::load_from_str(text).map_err(|err| AuthError::InvalidConfig {
         path: path.to_path_buf(),
         detail: err.to_string(),
     })?;
-
-    for key in table.keys() {
-        if !KNOWN_TOP_SECTIONS.contains(&key.as_str()) {
-            return Err(unknown_key_error(path, key, KNOWN_TOP_SECTIONS));
-        }
-    }
-
-    let Some(auth_value) = table.get("auth") else {
+    if docs.is_empty() {
         return Ok(ParsedSecretSpecLayer::default());
-    };
-    let auth_table = auth_value
-        .as_table()
-        .ok_or_else(|| AuthError::InvalidConfig {
+    }
+    if docs.len() > 1 {
+        return Err(AuthError::InvalidConfig {
             path: path.to_path_buf(),
-            detail: format!("expected table for \"auth\", got {}", auth_value.type_str()),
-        })?;
-
-    for key in auth_table.keys() {
-        if !KNOWN_AUTH_SECTIONS.contains(&key.as_str()) {
-            return Err(unknown_key_error(
-                path,
-                &format!("auth.{key}"),
-                &["auth.secretspec"],
-            ));
-        }
+            detail: "expected a single YAML document".to_owned(),
+        });
     }
-
-    let Some(secretspec_value) = auth_table.get("secretspec") else {
+    let root = &docs[0];
+    if matches!(root, Yaml::Null) {
         return Ok(ParsedSecretSpecLayer::default());
-    };
-    let secretspec_table = secretspec_value
-        .as_table()
-        .ok_or_else(|| AuthError::InvalidConfig {
+    }
+    let Some(root_map) = root.as_hash() else {
+        return Err(AuthError::InvalidConfig {
             path: path.to_path_buf(),
             detail: format!(
-                "expected table for \"auth.secretspec\", got {}",
-                secretspec_value.type_str()
+                "expected mapping at document root, got {}",
+                yaml_type_name(root)
             ),
-        })?;
+        });
+    };
 
-    for key in secretspec_table.keys() {
-        if !KNOWN_SECRETSPEC_KEYS.contains(&key.as_str()) {
-            return Err(unknown_key_error(path, key, KNOWN_SECRETSPEC_KEYS));
+    for key in root_map.keys() {
+        let key_str = yaml_key_str(path, key)?;
+        if !KNOWN_YAML_TOP_KEYS.contains(&key_str) {
+            return Err(unknown_key_error(path, key_str, KNOWN_YAML_TOP_KEYS));
         }
     }
 
-    let file = extract_optional_string(path, secretspec_table, "file")?;
-    let profile = extract_optional_string(path, secretspec_table, "profile")?;
-    let merge_profile = extract_optional_string(path, secretspec_table, "merge_profile")?;
-    let secret = extract_optional_string(path, secretspec_table, "secret")?;
+    let flat_file =
+        extract_yaml_optional_string_or_null(path, root_map, "secretspec_file", "secretspec_file")?;
+    let flat_profile =
+        extract_yaml_optional_string(path, root_map, "secretspec_profile", "secretspec_profile")?;
+    let flat_merge_profile = extract_yaml_optional_string(
+        path,
+        root_map,
+        "secretspec_merge_profile",
+        "secretspec_merge_profile",
+    )?;
+    let flat_secret =
+        extract_yaml_optional_string(path, root_map, "secretspec_secret", "secretspec_secret")?;
+
+    let nested = match root_map.get(&Yaml::String("auth".to_owned())) {
+        None | Some(Yaml::Null) => ParsedSecretSpecLayer::default(),
+        Some(auth_value) => {
+            let Some(auth_map) = auth_value.as_hash() else {
+                return Err(AuthError::InvalidConfig {
+                    path: path.to_path_buf(),
+                    detail: format!(
+                        "expected mapping for \"auth\", got {}",
+                        yaml_type_name(auth_value)
+                    ),
+                });
+            };
+            for key in auth_map.keys() {
+                let key_str = yaml_key_str(path, key)?;
+                if !KNOWN_AUTH_SECTIONS.contains(&key_str) {
+                    return Err(unknown_key_error(
+                        path,
+                        &format!("auth.{key_str}"),
+                        &["auth.secretspec"],
+                    ));
+                }
+            }
+            match auth_map.get(&Yaml::String("secretspec".to_owned())) {
+                None | Some(Yaml::Null) => ParsedSecretSpecLayer::default(),
+                Some(secretspec_value) => {
+                    let Some(ss_map) = secretspec_value.as_hash() else {
+                        return Err(AuthError::InvalidConfig {
+                            path: path.to_path_buf(),
+                            detail: format!(
+                                "expected mapping for \"auth.secretspec\", got {}",
+                                yaml_type_name(secretspec_value)
+                            ),
+                        });
+                    };
+                    for key in ss_map.keys() {
+                        let key_str = yaml_key_str(path, key)?;
+                        if !KNOWN_SECRETSPEC_KEYS.contains(&key_str) {
+                            return Err(unknown_key_error(path, key_str, KNOWN_SECRETSPEC_KEYS));
+                        }
+                    }
+                    ParsedSecretSpecLayer {
+                        file: extract_yaml_optional_string_or_null(
+                            path,
+                            ss_map,
+                            "file",
+                            "auth.secretspec.file",
+                        )?,
+                        profile: extract_yaml_optional_string(
+                            path,
+                            ss_map,
+                            "profile",
+                            "auth.secretspec.profile",
+                        )?,
+                        merge_profile: extract_yaml_optional_string(
+                            path,
+                            ss_map,
+                            "merge_profile",
+                            "auth.secretspec.merge_profile",
+                        )?,
+                        secret: extract_yaml_optional_string(
+                            path,
+                            ss_map,
+                            "secret",
+                            "auth.secretspec.secret",
+                        )?,
+                    }
+                }
+            }
+        }
+    };
 
     Ok(ParsedSecretSpecLayer {
-        file,
-        profile,
-        merge_profile,
-        secret,
+        file: merge_yaml_alias(path, "secretspec_file", "file", flat_file, nested.file)?,
+        profile: merge_yaml_alias(
+            path,
+            "secretspec_profile",
+            "profile",
+            flat_profile,
+            nested.profile,
+        )?,
+        merge_profile: merge_yaml_alias(
+            path,
+            "secretspec_merge_profile",
+            "merge_profile",
+            flat_merge_profile,
+            nested.merge_profile,
+        )?,
+        secret: merge_yaml_alias(
+            path,
+            "secretspec_secret",
+            "secret",
+            flat_secret,
+            nested.secret,
+        )?,
     })
 }
 
-fn extract_optional_string(
+fn merge_yaml_alias(
     path: &Path,
-    table: &toml::Table,
-    key: &str,
+    flat_key: &str,
+    nested_key: &str,
+    flat: Option<String>,
+    nested: Option<String>,
 ) -> Result<Option<String>, AuthError> {
-    let Some(value) = table.get(key) else {
+    match (flat, nested) {
+        (Some(_), Some(_)) => Err(AuthError::InvalidConfig {
+            path: path.to_path_buf(),
+            detail: format!(
+                "conflicting keys \"{flat_key}\" and \"auth.secretspec.{nested_key}\" in the same config file"
+            ),
+        }),
+        (Some(v), None) | (None, Some(v)) => Ok(Some(v)),
+        (None, None) => Ok(None),
+    }
+}
+
+fn yaml_key_str<'a>(path: &Path, key: &'a Yaml) -> Result<&'a str, AuthError> {
+    key.as_str().ok_or_else(|| AuthError::InvalidConfig {
+        path: path.to_path_buf(),
+        detail: format!("expected string key, got {}", yaml_type_name(key)),
+    })
+}
+
+fn extract_yaml_optional_string(
+    path: &Path,
+    map: &yaml_rust2::yaml::Hash,
+    key: &str,
+    full_key: &str,
+) -> Result<Option<String>, AuthError> {
+    let Some(value) = map.get(&Yaml::String(key.to_owned())) else {
         return Ok(None);
     };
     value
@@ -539,10 +654,52 @@ fn extract_optional_string(
         .ok_or_else(|| AuthError::InvalidConfig {
             path: path.to_path_buf(),
             detail: format!(
-                "expected string for \"auth.secretspec.{key}\", got {}",
-                value.type_str()
+                "expected string for \"{full_key}\", got {}",
+                yaml_type_name(value)
             ),
         })
+}
+
+fn extract_yaml_optional_string_or_null(
+    path: &Path,
+    map: &yaml_rust2::yaml::Hash,
+    key: &str,
+    full_key: &str,
+) -> Result<Option<String>, AuthError> {
+    let Some(value) = map.get(&Yaml::String(key.to_owned())) else {
+        return Ok(None);
+    };
+    match value {
+        Yaml::Null => Ok(Some(String::new())),
+        Yaml::String(s) => Ok(Some(s.clone())),
+        other @ (Yaml::Real(_)
+        | Yaml::Integer(_)
+        | Yaml::Boolean(_)
+        | Yaml::Array(_)
+        | Yaml::Hash(_)
+        | Yaml::Alias(_)
+        | Yaml::BadValue) => Err(AuthError::InvalidConfig {
+            path: path.to_path_buf(),
+            detail: format!(
+                "expected string or null for \"{full_key}\", got {}",
+                yaml_type_name(other)
+            ),
+        }),
+    }
+}
+
+fn yaml_type_name(value: &Yaml) -> &'static str {
+    match value {
+        Yaml::Real(_) => "float",
+        Yaml::Integer(_) => "integer",
+        Yaml::String(_) => "string",
+        Yaml::Boolean(_) => "boolean",
+        Yaml::Array(_) => "sequence",
+        Yaml::Hash(_) => "mapping",
+        Yaml::Alias(_) => "alias",
+        Yaml::Null => "null",
+        Yaml::BadValue => "invalid value",
+    }
 }
 
 fn apply_parsed_layer(
@@ -1387,13 +1544,14 @@ mod tests {
         let inputs = AuthInputs {
             home_dir: Some(PathBuf::from("/example/home")),
             user_config: Some((
-                PathBuf::from("/example/home/.config/git-marshal/config.toml"),
-                r#"
-[auth.secretspec]
-file = "~/.config/secretspec/from-user.toml"
-profile = "user-prof"
-secret = "USER_TOKEN"
-"#
+                PathBuf::from("/example/home/.config/git-marshal/config.yaml"),
+                concat!(
+                    "auth:\n",
+                    "  secretspec:\n",
+                    "    file: ~/.config/secretspec/from-user.toml\n",
+                    "    profile: user-prof\n",
+                    "    secret: USER_TOKEN\n",
+                )
                 .to_owned(),
             )),
             project_secretspec: Some((
@@ -1424,26 +1582,28 @@ secret = "USER_TOKEN"
 
     #[test]
     fn partial_project_config_overrides_user_config_over_defaults() -> Result<(), AuthError> {
-        let user_path = PathBuf::from("/example/home/.config/git-marshal/config.toml");
-        let project_path = PathBuf::from("/work/repo/.git-marshal.toml");
+        let user_path = PathBuf::from("/example/home/.config/git-marshal/config.yaml");
+        let project_path = PathBuf::from("/work/repo/.git-marshal.yaml");
         let inputs = ConfigInputs {
             home_dir: Some(PathBuf::from("/example/home")),
             user_config: Some((
                 user_path.clone(),
-                r#"
-[auth.secretspec]
-file = "~/.config/secretspec/github.toml"
-profile = "read-only"
-"#
+                concat!(
+                    "auth:\n",
+                    "  secretspec:\n",
+                    "    file: ~/.config/secretspec/github.toml\n",
+                    "    profile: read-only\n",
+                )
                 .to_owned(),
             )),
             project_config: Some((
                 project_path.clone(),
-                r#"
-[auth.secretspec]
-merge_profile = "release-merge"
-secret = "GH_PAT"
-"#
+                concat!(
+                    "auth:\n",
+                    "  secretspec:\n",
+                    "    merge_profile: release-merge\n",
+                    "    secret: GH_PAT\n",
+                )
                 .to_owned(),
             )),
             ..ConfigInputs::default()
@@ -1486,19 +1646,19 @@ secret = "GH_PAT"
 
     #[test]
     fn layered_precedence_and_unset_file_semantics() -> Result<(), AuthError> {
-        let user_path = PathBuf::from("/example/home/.config/git-marshal/config.toml");
-        let project_path = PathBuf::from("/work/repo/.git-marshal.toml");
+        let user_path = PathBuf::from("/example/home/.config/git-marshal/config.yaml");
+        let project_path = PathBuf::from("/work/repo/.git-marshal.yaml");
 
-        // Project `file = ""` unsets user's `file` back to auto-discovery.
+        // Project `file: ""` unsets user's `file` back to auto-discovery.
         let unset_in_project = ConfigInputs {
             home_dir: Some(PathBuf::from("/example/home")),
             user_config: Some((
                 user_path.clone(),
-                "[auth.secretspec]\nfile = \"~/.config/secretspec/user.toml\"\n".to_owned(),
+                "auth:\n  secretspec:\n    file: ~/.config/secretspec/user.toml\n".to_owned(),
             )),
             project_config: Some((
                 project_path.clone(),
-                "[auth.secretspec]\nfile = \"\"\n".to_owned(),
+                "auth:\n  secretspec:\n    file: \"\"\n".to_owned(),
             )),
             ..ConfigInputs::default()
         };
@@ -1553,13 +1713,13 @@ secret = "GH_PAT"
     }
 
     #[test]
-    fn empty_toml_files_are_valid_and_yield_defaults() -> Result<(), AuthError> {
+    fn empty_yaml_files_are_valid_and_yield_defaults() -> Result<(), AuthError> {
         let inputs = ConfigInputs {
             user_config: Some((
-                PathBuf::from("/example/home/.config/git-marshal/config.toml"),
+                PathBuf::from("/example/home/.config/git-marshal/config.yaml"),
                 "# comment only\n".to_owned(),
             )),
-            project_config: Some((PathBuf::from("/work/repo/.git-marshal.toml"), String::new())),
+            project_config: Some((PathBuf::from("/work/repo/.git-marshal.yaml"), String::new())),
             ..ConfigInputs::default()
         };
         let resolved = resolve_effective_config(&inputs, &AuthFlags::default())?;
@@ -1569,24 +1729,24 @@ secret = "GH_PAT"
 
     #[test]
     fn rejects_unknown_sections_and_keys_with_closest_suggestion() {
-        let path = PathBuf::from("/work/repo/.git-marshal.toml");
+        let path = PathBuf::from("/work/repo/.git-marshal.yaml");
 
         let bad_section = ConfigInputs {
-            project_config: Some((path.clone(), "[atuh]\n".to_owned())),
+            project_config: Some((path.clone(), "atuh: {}\n".to_owned())),
             ..ConfigInputs::default()
         };
         let err_section = resolve_effective_config(&bad_section, &AuthFlags::default())
             .err()
             .map(|e| e.to_string())
             .unwrap_or_default();
-        assert!(err_section.contains("/work/repo/.git-marshal.toml"));
+        assert!(err_section.contains("/work/repo/.git-marshal.yaml"));
         assert!(err_section.contains("\"atuh\""));
         assert!(err_section.contains("did you mean \"auth\"?"));
 
         let bad_key = ConfigInputs {
             project_config: Some((
                 path,
-                "[auth.secretspec]\nprofiel = \"default\"\n".to_owned(),
+                "auth:\n  secretspec:\n    profiel: default\n".to_owned(),
             )),
             ..ConfigInputs::default()
         };
@@ -1594,14 +1754,14 @@ secret = "GH_PAT"
             .err()
             .map(|e| e.to_string())
             .unwrap_or_default();
-        assert!(err_key.contains("/work/repo/.git-marshal.toml"));
+        assert!(err_key.contains("/work/repo/.git-marshal.yaml"));
         assert!(err_key.contains("\"profiel\""));
         assert!(err_key.contains("did you mean \"profile\"?"));
     }
 
     #[test]
     fn rejects_empty_profile_merge_profile_secret_and_whitespace_file_with_quoted_values() {
-        let path = PathBuf::from("/work/repo/.git-marshal.toml");
+        let path = PathBuf::from("/work/repo/.git-marshal.yaml");
         for (key, value) in [
             ("profile", ""),
             ("merge_profile", "   "),
@@ -1611,7 +1771,7 @@ secret = "GH_PAT"
             let inputs = ConfigInputs {
                 project_config: Some((
                     path.clone(),
-                    format!("[auth.secretspec]\n{key} = {value:?}\n"),
+                    format!("auth:\n  secretspec:\n    {key}: {value:?}\n"),
                 )),
                 ..ConfigInputs::default()
             };
@@ -1932,33 +2092,39 @@ secret = "GH_PAT"
     }
 
     #[test]
-    fn shipped_defaults_toml_parses_and_matches_schema_keys() -> Result<(), AuthError> {
-        let table: toml::Table =
-            toml::from_str(SHIPPED_DEFAULTS_TOML).map_err(|err| AuthError::InvalidConfig {
-                path: PathBuf::from("defaults.toml"),
+    fn shipped_defaults_yaml_parses_and_matches_schema_keys() -> Result<(), AuthError> {
+        let docs = YamlLoader::load_from_str(SHIPPED_DEFAULTS_YAML).map_err(|err| {
+            AuthError::InvalidConfig {
+                path: PathBuf::from("defaults.yaml"),
                 detail: err.to_string(),
-            })?;
-        let top_keys: Vec<&str> = table.keys().map(String::as_str).collect();
+            }
+        })?;
+        assert_eq!(docs.len(), 1);
+        let root_map = docs[0].as_hash().ok_or_else(|| AuthError::InvalidConfig {
+            path: PathBuf::from("defaults.yaml"),
+            detail: "expected mapping root".to_owned(),
+        })?;
+        let top_keys: Vec<&str> = root_map.keys().filter_map(Yaml::as_str).collect();
         assert_eq!(top_keys, vec!["auth"]);
 
-        let auth_table = table
-            .get("auth")
-            .and_then(toml::Value::as_table)
+        let auth_map = root_map
+            .get(&Yaml::String("auth".to_owned()))
+            .and_then(Yaml::as_hash)
             .ok_or_else(|| AuthError::InvalidConfig {
-                path: PathBuf::from("defaults.toml"),
-                detail: "missing [auth] table".to_owned(),
+                path: PathBuf::from("defaults.yaml"),
+                detail: "missing auth mapping".to_owned(),
             })?;
-        let auth_keys: Vec<&str> = auth_table.keys().map(String::as_str).collect();
+        let auth_keys: Vec<&str> = auth_map.keys().filter_map(Yaml::as_str).collect();
         assert_eq!(auth_keys, vec!["secretspec"]);
 
-        let secretspec_table = auth_table
-            .get("secretspec")
-            .and_then(toml::Value::as_table)
+        let secretspec_map = auth_map
+            .get(&Yaml::String("secretspec".to_owned()))
+            .and_then(Yaml::as_hash)
             .ok_or_else(|| AuthError::InvalidConfig {
-                path: PathBuf::from("defaults.toml"),
-                detail: "missing [auth.secretspec] table".to_owned(),
+                path: PathBuf::from("defaults.yaml"),
+                detail: "missing auth.secretspec mapping".to_owned(),
             })?;
-        let mut key_names: Vec<&str> = secretspec_table.keys().map(String::as_str).collect();
+        let mut key_names: Vec<&str> = secretspec_map.keys().filter_map(Yaml::as_str).collect();
         key_names.sort_unstable();
         assert_eq!(
             key_names,
@@ -1975,15 +2141,19 @@ secret = "GH_PAT"
     }
 
     #[test]
-    fn shipped_defaults_toml_has_doc_comment_above_every_key() {
-        let lines: Vec<&str> = SHIPPED_DEFAULTS_TOML.lines().collect();
+    fn shipped_defaults_yaml_has_doc_comment_above_every_key() {
+        let lines: Vec<&str> = SHIPPED_DEFAULTS_YAML.lines().collect();
         let mut key_count = 0usize;
         for (idx, raw) in lines.iter().enumerate() {
             let trimmed = raw.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('[') {
+            if trimmed.is_empty()
+                || trimmed.starts_with('#')
+                || trimmed == "auth:"
+                || trimmed == "secretspec:"
+            {
                 continue;
             }
-            if trimmed.contains('=') {
+            if trimmed.contains(':') {
                 key_count += 1;
                 let prev = idx.checked_sub(1).and_then(|i| lines.get(i)).copied();
                 assert!(
@@ -1999,18 +2169,18 @@ secret = "GH_PAT"
     fn formats_effective_config_with_provenance_comments_and_home_abbreviation()
     -> Result<(), AuthError> {
         let home = PathBuf::from("/example/home");
-        let user_path = home.join(".config/git-marshal/config.toml");
-        let project_path = PathBuf::from("/work/repo/.git-marshal.toml");
+        let user_path = home.join(".config/git-marshal/config.yaml");
+        let project_path = PathBuf::from("/work/repo/.git-marshal.yaml");
         let inputs = ConfigInputs {
             home_dir: Some(home.clone()),
             user_config: Some((
                 user_path,
-                "[auth.secretspec]\nfile = \"~/.config/secretspec/github.toml\"\nprofile = \"work\"\n"
+                "auth:\n  secretspec:\n    file: ~/.config/secretspec/github.toml\n    profile: work\n"
                     .to_owned(),
             )),
             project_config: Some((
                 project_path,
-                "[auth.secretspec]\nmerge_profile = \"release-merge\"\n".to_owned(),
+                "auth:\n  secretspec:\n    merge_profile: release-merge\n".to_owned(),
             )),
             env: ConfigEnvOverrides {
                 secret: Some("CUSTOM_GH_TOKEN".to_owned()),
@@ -2024,9 +2194,9 @@ secret = "GH_PAT"
         assert_eq!(
             rendered,
             concat!(
-                "auth.secretspec.file = \"~/.config/secretspec/github.toml\"  # user: ~/.config/git-marshal/config.toml\n",
-                "auth.secretspec.profile = \"work\"  # user: ~/.config/git-marshal/config.toml\n",
-                "auth.secretspec.merge_profile = \"release-merge\"  # project: /work/repo/.git-marshal.toml\n",
+                "auth.secretspec.file = \"~/.config/secretspec/github.toml\"  # user: ~/.config/git-marshal/config.yaml\n",
+                "auth.secretspec.profile = \"work\"  # user: ~/.config/git-marshal/config.yaml\n",
+                "auth.secretspec.merge_profile = \"release-merge\"  # project: /work/repo/.git-marshal.yaml\n",
                 "auth.secretspec.secret = \"CUSTOM_GH_TOKEN\"  # env: GIT_MARSHAL_AUTH_SECRETSPEC_SECRET\n",
             )
         );
@@ -2042,6 +2212,119 @@ secret = "GH_PAT"
                 "auth.secretspec.secret = \"GITHUB_TOKEN\"  # defaults\n",
             )
         );
+        Ok(())
+    }
+
+    #[test]
+    fn yaml_config_supports_flat_and_nested_keys_and_xdg_precedence() -> Result<(), AuthError> {
+        let home = PathBuf::from("/example/home");
+        let xdg = PathBuf::from("/example/xdg");
+        let user_yaml =
+            user_config_path(Some(&xdg), Some(&home)).ok_or_else(|| AuthError::InvalidConfig {
+                path: PathBuf::from("user_config_path"),
+                detail: "expected Some path".to_owned(),
+            })?;
+        assert_eq!(
+            user_yaml,
+            PathBuf::from("/example/xdg/git-marshal/config.yaml")
+        );
+
+        let project_yaml = PathBuf::from("/work/repo/.git-marshal.yaml");
+        let inputs = ConfigInputs {
+            home_dir: Some(home),
+            xdg_config_home: Some(xdg),
+            user_config: Some((
+                user_yaml.clone(),
+                "secretspec_file: ~/.config/secretspec/from-yaml.toml\nsecretspec_profile: work\n"
+                    .to_owned(),
+            )),
+            project_config: Some((
+                project_yaml.clone(),
+                "auth:\n  secretspec:\n    merge_profile: release-merge\n    secret: PROJ_TOKEN\n"
+                    .to_owned(),
+            )),
+            ..ConfigInputs::default()
+        };
+
+        let resolved = resolve_effective_config(&inputs, &AuthFlags::default())?;
+        assert_eq!(
+            resolved.file.value,
+            Some(PathBuf::from(
+                "/example/home/.config/secretspec/from-yaml.toml"
+            ))
+        );
+        assert_eq!(
+            resolved.file.provenance,
+            ConfigProvenance::from_file(ConfigLayer::User, &user_yaml)
+        );
+        assert_eq!(resolved.profile.value, "work");
+        assert_eq!(resolved.merge_profile.value, "release-merge");
+        assert_eq!(resolved.secret.value, "PROJ_TOKEN");
+
+        // Env overrides YAML, and CLI overrides env.
+        let with_env = ConfigInputs {
+            env: ConfigEnvOverrides {
+                file: Some("~/env-override.toml".to_owned()),
+                ..ConfigEnvOverrides::default()
+            },
+            ..inputs
+        };
+        let resolved_env = resolve_effective_config(&with_env, &AuthFlags::default())?;
+        assert_eq!(
+            resolved_env.file.value,
+            Some(PathBuf::from("/example/home/env-override.toml"))
+        );
+        assert_eq!(resolved_env.file.provenance, ConfigProvenance::env());
+
+        let resolved_cli = resolve_effective_config(
+            &with_env,
+            &AuthFlags {
+                secretspec_file: Some(PathBuf::from("~/cli-override.toml")),
+                ..AuthFlags::default()
+            },
+        )?;
+        assert_eq!(
+            resolved_cli.file.value,
+            Some(PathBuf::from("/example/home/cli-override.toml"))
+        );
+        assert_eq!(resolved_cli.file.provenance, ConfigProvenance::cli());
+
+        // Null unsets file back to auto-discovery.
+        let null_unset = ConfigInputs {
+            user_config: Some((user_yaml.clone(), "secretspec_file: null\n".to_owned())),
+            ..ConfigInputs::default()
+        };
+        assert_eq!(
+            resolve_effective_config(&null_unset, &AuthFlags::default())?
+                .file
+                .value,
+            None
+        );
+
+        // Conflicting flat and nested keys in the same YAML file fail validation.
+        let conflict = ConfigInputs {
+            user_config: Some((
+                user_yaml.clone(),
+                "secretspec_file: a.toml\nauth:\n  secretspec:\n    file: b.toml\n".to_owned(),
+            )),
+            ..ConfigInputs::default()
+        };
+        let conflict_err = resolve_effective_config(&conflict, &AuthFlags::default())
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(conflict_err.contains("conflicting keys"));
+
+        // Unknown YAML key suggests closest known key.
+        let unknown = ConfigInputs {
+            user_config: Some((user_yaml, "secretspec_fiel: a.toml\n".to_owned())),
+            ..ConfigInputs::default()
+        };
+        let unknown_err = resolve_effective_config(&unknown, &AuthFlags::default())
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(unknown_err.contains("did you mean \"secretspec_file\"?"));
         Ok(())
     }
 }
