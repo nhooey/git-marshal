@@ -5,6 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use git_marshal_core::forge::auth::{EnvDelta, apply_env_delta};
 use git_marshal_core::forge::{Forge, RepoId};
 use git_marshal_core::journal::{JournalError, JournalFile};
 use git_marshal_core::stack::PrNumber;
@@ -65,16 +66,25 @@ pub trait StackPublishEdge: RewriteEdge {
 pub struct CliStackPublishEdge {
     repo_dir: PathBuf,
     rewrite: crate::rewrite::CliRewriteEdge,
+    child_env: EnvDelta,
 }
 
 impl CliStackPublishEdge {
     /// Creates an edge operating inside `repo_dir`.
     #[must_use]
     pub fn new(repo_dir: impl Into<PathBuf>) -> Self {
+        Self::with_child_env(repo_dir, EnvDelta::default())
+    }
+
+    /// Creates an edge operating inside `repo_dir` with capability-resolved
+    /// child credentials applied to `gh stack link`.
+    #[must_use]
+    pub fn with_child_env(repo_dir: impl Into<PathBuf>, child_env: EnvDelta) -> Self {
         let dir = repo_dir.into();
         Self {
             rewrite: crate::rewrite::CliRewriteEdge::new(&dir),
             repo_dir: dir,
+            child_env,
         }
     }
 }
@@ -118,10 +128,12 @@ impl StackPublishEdge for CliStackPublishEdge {
         if branches.len() < 2 {
             return Ok(());
         }
-        let output = Command::new("gh")
-            .current_dir(&self.repo_dir)
+        let mut cmd = Command::new("gh");
+        cmd.current_dir(&self.repo_dir)
             .args(["stack", "link"])
-            .args(branches)
+            .args(branches);
+        apply_env_delta(&mut cmd, &self.child_env);
+        let output = cmd
             .output()
             .map_err(|err| StackPublishError::LinkStack(err.to_string()))?;
         if output.status.success() {

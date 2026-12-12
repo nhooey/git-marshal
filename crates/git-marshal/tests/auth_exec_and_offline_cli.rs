@@ -116,6 +116,54 @@ fn auth_exec_injects_token_unsets_gh_token_on_merge_and_forwards_exit_code()
     assert!(merge_stdout.contains("GH_TOKEN=<unset>"));
     assert!(merge_stdout.contains("ARG=merge-arg"));
     assert!(merge_stderr.is_empty());
+
+    // 3. Standard scope with inherited `GH_TOKEN=credentinel-placeholder`: env rejects the
+    // placeholder, falls through to secretspec, strips GH_TOKEN, and injects GITHUB_TOKEN.
+    let placeholder_out = Command::new(env!("CARGO_BIN_EXE_git-marshal"))
+        .current_dir(dir.path())
+        .env_clear()
+        .env("PATH", &path_env)
+        .env("GH_TOKEN", "credentinel-placeholder")
+        .args([
+            "auth",
+            "exec",
+            "--reason",
+            "placeholder fallback",
+            "--",
+            &probe_child.display().to_string(),
+            "fallback-arg",
+            "0",
+        ])
+        .output()?;
+
+    assert_eq!(placeholder_out.status.code(), Some(0));
+    let ph_stdout = String::from_utf8_lossy(&placeholder_out.stdout);
+    let ph_stderr = String::from_utf8_lossy(&placeholder_out.stderr);
+    assert!(ph_stdout.contains("GITHUB_TOKEN=stub-standard-secret-abc"));
+    assert!(ph_stdout.contains("GH_TOKEN=<unset>"));
+    assert!(ph_stdout.contains("ARG=fallback-arg"));
+    assert!(ph_stderr.contains("auth: reading GITHUB_TOKEN via secretspec"));
+    Ok(())
+}
+
+#[test]
+fn auth_exec_validates_config_even_when_gh_token_is_set() -> Result<(), Box<dyn std::error::Error>>
+{
+    let dir = tempfile::tempdir()?;
+    std::fs::write(
+        dir.path().join(".git-marshal.yaml"),
+        "unknown-field: true\n",
+    )?;
+
+    let out = Command::new(env!("CARGO_BIN_EXE_git-marshal"))
+        .current_dir(dir.path())
+        .env_clear()
+        .env("GH_TOKEN", "everyday-token")
+        .args(["auth", "exec", "--", "true"])
+        .output()?;
+
+    assert_eq!(out.status.code(), Some(1));
+    assert!(!out.stderr.is_empty());
     Ok(())
 }
 
@@ -217,6 +265,8 @@ fn offline_subcommands_succeed_with_empty_env_and_no_secretspec_on_path()
         "config show stderr: {}",
         String::from_utf8_lossy(&config_out.stderr)
     );
-    assert!(String::from_utf8_lossy(&config_out.stdout).contains("auth.secretspec.profile"));
+    let config_stdout = String::from_utf8_lossy(&config_out.stdout);
+    assert!(config_stdout.contains("plugins:"));
+    assert!(config_stdout.contains("capabilities:"));
     Ok(())
 }
