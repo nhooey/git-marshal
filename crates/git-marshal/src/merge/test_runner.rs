@@ -1,9 +1,11 @@
 //! Throwaway-branch combined test runner with conflict exclusion and bisection.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use tempfile::TempDir;
 use thiserror::Error;
 
 use crate::merge::plan::model::{
@@ -60,6 +62,15 @@ pub trait RepoTestWorkspace {
     ///
     /// Returns [`TestRunnerError`] if the throwaway branch cannot be prepared.
     fn reset_throwaway(&mut self, base_ref: &str) -> Result<String, TestRunnerError>;
+
+    /// Resets the throwaway worktree `HEAD` and working tree back to `commit`
+    /// (for example, rolling back a partially merged multi-PR unit after a
+    /// later PR in the unit conflicts).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TestRunnerError`] if the reset fails.
+    fn reset_to_commit(&mut self, commit: &str) -> Result<(), TestRunnerError>;
 
     /// Attempts to merge `commit` into the throwaway branch, aborting the merge
     /// cleanly on conflict and returning sorted conflicting file paths.
@@ -155,7 +166,7 @@ where
 
     if tests_so_far >= budget {
         return Ok(BisectOutcome {
-            failing_units: Vec::new(),
+            failing_units: budget_exhausted_failures(units),
             tests_run: tests_so_far,
             budget_exhausted: true,
         });
@@ -171,7 +182,7 @@ where
 
     if after_left >= budget {
         return Ok(BisectOutcome {
-            failing_units: Vec::new(),
+            failing_units: budget_exhausted_failures(units),
             tests_run: after_left,
             budget_exhausted: true,
         });
@@ -235,7 +246,7 @@ pub fn run_repository_combined_test<W: RepoTestWorkspace>(
     )?;
 
     if tested_heads.is_empty() {
-        let _ = workspace.cleanup();
+        workspace.cleanup()?;
         return Ok(RepoTestResult {
             repository: repo.repository.clone(),
             default_tip: Some(default_tip),
@@ -263,6 +274,7 @@ pub fn run_repository_combined_test<W: RepoTestWorkspace>(
                 .flat_map(|unit| unit.below_cut.iter())
                 .filter(|pr_ref| !excluded_prs.contains(*pr_ref))
                 .filter_map(|pr_ref| prs_by_ref.get(pr_ref).copied())
+                .filter(|pr| pr.outcome == PrOutcome::Ready)
                 .collect();
 
             let merged_ok = subset_prs.iter().try_fold(true, |ok, pr| {
@@ -280,7 +292,12 @@ pub fn run_repository_combined_test<W: RepoTestWorkspace>(
             }
             workspace.run_test_command(&config.test_command, config.caller_path.as_deref())
         })?;
-        (RepoTestStatus::Failed, bisect.failing_units)
+        let failing = if bisect.failing_units.is_empty() {
+            budget_exhausted_failures(&combined_units)
+        } else {
+            bisect.failing_units
+        };
+        (RepoTestStatus::Failed, failing)
     };
 
     workspace.cleanup()?;
@@ -357,6 +374,16 @@ fn merge_candidate_units<W: RepoTestWorkspace>(
     )
 }
 
+fn budget_exhausted_failures(units: &[PrRef]) -> Vec<UnitFailure> {
+    units
+        .iter()
+        .map(|unit| UnitFailure {
+            unit: unit.clone(),
+            reason: Some("bisection budget exhausted".to_owned()),
+        })
+        .collect()
+}
+
 fn merge_unit_prs<W: RepoTestWorkspace>(
     ready_prs: &[&PlannedPr],
     unit_id: &PrRef,
@@ -364,40 +391,39 @@ fn merge_unit_prs<W: RepoTestWorkspace>(
     starting_tip: &str,
     workspace: &mut W,
 ) -> Result<(Vec<TestedHead>, Option<ConflictEntry>, String), TestRunnerError> {
-    ready_prs.iter().try_fold(
-        (Vec::new(), None, starting_tip.to_owned()),
-        |(heads, conflict, tip), pr| {
-            if conflict.is_some() {
-                return Ok((heads, conflict, tip));
+    let mut heads = Vec::new();
+    let mut tip = starting_tip.to_owned();
+
+    for pr in ready_prs {
+        match workspace.try_merge_commit(&pr.head_commit)? {
+            MergeTrialOutcome::Merged { commit } => {
+                heads.push(TestedHead {
+                    pull_request: pr.pull_request.clone(),
+                    head_commit: pr.head_commit.clone(),
+                });
+                tip = commit;
             }
-            match workspace.try_merge_commit(&pr.head_commit)? {
-                MergeTrialOutcome::Merged { commit } => {
-                    let next_heads = heads
-                        .into_iter()
-                        .chain(std::iter::once(TestedHead {
-                            pull_request: pr.pull_request.clone(),
-                            head_commit: pr.head_commit.clone(),
-                        }))
-                        .collect();
-                    Ok((next_heads, None, commit))
+            MergeTrialOutcome::Conflicted { files } => {
+                if !heads.is_empty() {
+                    workspace.reset_to_commit(starting_tip)?;
                 }
-                MergeTrialOutcome::Conflicted { files } => {
-                    let sorted_files: Vec<String> = files
-                        .into_iter()
-                        .collect::<BTreeSet<_>>()
-                        .into_iter()
-                        .collect();
-                    let entry = ConflictEntry {
-                        pull_request: pr.pull_request.clone(),
-                        unit: Some(unit_id.clone()),
-                        files: sorted_files,
-                        conflicts_with: prior_tested_refs.to_vec(),
-                    };
-                    Ok((heads, Some(entry), tip))
-                }
+                let sorted_files: Vec<String> = files
+                    .into_iter()
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                let entry = ConflictEntry {
+                    pull_request: pr.pull_request.clone(),
+                    unit: Some(unit_id.clone()),
+                    files: sorted_files,
+                    conflicts_with: prior_tested_refs.to_vec(),
+                };
+                return Ok((Vec::new(), Some(entry), starting_tip.to_owned()));
             }
-        },
-    )
+        }
+    }
+
+    Ok((heads, None, tip))
 }
 
 /// Runs combined testing across every repository in `plan` in topological order,
@@ -434,14 +460,29 @@ where
                 &mut workspace,
             )?;
 
+            let failed_unit_ids: BTreeSet<&PrRef> =
+                if repo_res.test == RepoTestStatus::Failed && repo_res.test_failed.is_empty() {
+                    repo_res.combined.iter().collect()
+                } else {
+                    repo_res.test_failed.iter().map(|f| &f.unit).collect()
+                };
+
             let newly_failed: BTreeSet<PrRef> = repo_res
                 .conflicts
                 .iter()
-                .map(|c| c.pull_request.clone())
-                .chain(repo_res.test_failed.iter().flat_map(|f| {
+                .flat_map(|c| {
+                    let unit_prs = c.unit.iter().flat_map(|unit_id| {
+                        plan.units
+                            .iter()
+                            .filter(move |u| &u.unit == unit_id)
+                            .flat_map(|u| u.pull_requests.iter().cloned())
+                    });
+                    std::iter::once(c.pull_request.clone()).chain(unit_prs)
+                })
+                .chain(failed_unit_ids.into_iter().flat_map(|unit_id| {
                     plan.units
                         .iter()
-                        .filter(|u| u.unit == f.unit)
+                        .filter(move |u| &u.unit == unit_id)
                         .flat_map(|u| u.pull_requests.iter().cloned())
                 }))
                 .collect();
@@ -488,40 +529,81 @@ pub fn expand_excluded_dependents(
 #[derive(Debug)]
 pub struct GitWorktreeWorkspace {
     checkout: PathBuf,
+    _temp_dir: TempDir,
     worktree_dir: PathBuf,
 }
 
 impl GitWorktreeWorkspace {
-    /// Creates a workspace handle for `checkout` using a fresh temporary
-    /// worktree path under `temp_root`.
-    #[must_use]
-    pub fn new(checkout: impl Into<PathBuf>, temp_root: &Path, label: &str) -> Self {
+    /// Creates a workspace handle for `checkout` using a fresh unique temporary
+    /// worktree directory under `temp_root`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TestRunnerError::Io`] if the temporary directory cannot be created.
+    pub fn new(
+        checkout: impl Into<PathBuf>,
+        temp_root: &Path,
+        label: &str,
+    ) -> Result<Self, TestRunnerError> {
         let safe_label: String = label
             .chars()
             .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '-' })
             .collect();
-        Self {
+        let temp_dir = tempfile::Builder::new()
+            .prefix(&format!("train-wt-{safe_label}-"))
+            .tempdir_in(temp_root)
+            .map_err(|err| TestRunnerError::Io(err.to_string()))?;
+        let worktree_dir = temp_dir.path().join("wt");
+        Ok(Self {
             checkout: checkout.into(),
-            worktree_dir: temp_root.join(format!("train-wt-{safe_label}")),
+            _temp_dir: temp_dir,
+            worktree_dir,
+        })
+    }
+
+    /// Returns the path of the temporary worktree directory.
+    #[must_use]
+    pub fn worktree_dir(&self) -> &Path {
+        &self.worktree_dir
+    }
+}
+
+impl Drop for GitWorktreeWorkspace {
+    fn drop(&mut self) {
+        if self.worktree_dir.exists() {
+            let _ = run_git_os(
+                &self.checkout,
+                &[
+                    OsStr::new("worktree"),
+                    OsStr::new("remove"),
+                    OsStr::new("--force"),
+                    self.worktree_dir.as_os_str(),
+                ],
+            );
         }
     }
 }
 
 impl RepoTestWorkspace for GitWorktreeWorkspace {
     fn reset_throwaway(&mut self, base_ref: &str) -> Result<String, TestRunnerError> {
-        let _ = self.cleanup();
-        run_git(
+        self.cleanup()?;
+        let _ = run_git_os(
             &self.checkout,
             &[
-                "worktree",
-                "add",
-                "--detach",
-                &self.worktree_dir.display().to_string(),
-                base_ref,
+                OsStr::new("worktree"),
+                OsStr::new("add"),
+                OsStr::new("--detach"),
+                self.worktree_dir.as_os_str(),
+                OsStr::new(base_ref),
             ],
         )?;
         let tip = run_git(&self.worktree_dir, &["rev-parse", "HEAD"])?;
         Ok(tip.trim().to_owned())
+    }
+
+    fn reset_to_commit(&mut self, commit: &str) -> Result<(), TestRunnerError> {
+        let _ = run_git(&self.worktree_dir, &["reset", "--hard", commit])?;
+        Ok(())
     }
 
     fn try_merge_commit(&mut self, commit: &str) -> Result<MergeTrialOutcome, TestRunnerError> {
@@ -534,7 +616,7 @@ impl RepoTestWorkspace for GitWorktreeWorkspace {
             .args(["merge", "--no-ff", "--no-edit", commit])
             .output()
             .map_err(|err| TestRunnerError::GitCommand {
-                command: format!("git merge {commit}"),
+                command: format!("git merge --no-ff --no-edit {commit}"),
                 detail: err.to_string(),
             })?;
 
@@ -545,6 +627,7 @@ impl RepoTestWorkspace for GitWorktreeWorkspace {
             });
         }
 
+        let has_merge_head = has_git_ref(&self.worktree_dir, "MERGE_HEAD")?;
         let unmerged = run_git(
             &self.worktree_dir,
             &["diff", "--name-only", "--diff-filter=U"],
@@ -556,7 +639,25 @@ impl RepoTestWorkspace for GitWorktreeWorkspace {
             .filter(|line| !line.is_empty())
             .map(str::to_owned)
             .collect();
-        let _ = run_git(&self.worktree_dir, &["merge", "--abort"]);
+
+        if !has_merge_head && files.is_empty() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+            let detail = if stderr.is_empty() {
+                String::from_utf8_lossy(&output.stdout).trim().to_owned()
+            } else {
+                stderr
+            };
+            return Err(TestRunnerError::GitCommand {
+                command: format!("git merge --no-ff --no-edit {commit}"),
+                detail,
+            });
+        }
+
+        if has_merge_head {
+            let _ = run_git(&self.worktree_dir, &["merge", "--abort"])?;
+        } else {
+            let _ = run_git(&self.worktree_dir, &["merge", "--abort"]);
+        }
         Ok(MergeTrialOutcome::Conflicted { files })
     }
 
@@ -574,27 +675,49 @@ impl RepoTestWorkspace for GitWorktreeWorkspace {
 
     fn cleanup(&mut self) -> Result<(), TestRunnerError> {
         if self.worktree_dir.exists() {
-            let _ = run_git(
+            let _ = run_git_os(
                 &self.checkout,
                 &[
-                    "worktree",
-                    "remove",
-                    "--force",
-                    &self.worktree_dir.display().to_string(),
+                    OsStr::new("worktree"),
+                    OsStr::new("remove"),
+                    OsStr::new("--force"),
+                    self.worktree_dir.as_os_str(),
                 ],
-            );
+            )?;
         }
         Ok(())
     }
 }
 
+fn has_git_ref(dir: &Path, git_ref: &str) -> Result<bool, TestRunnerError> {
+    let output = Command::new("git")
+        .current_dir(dir)
+        .args(["rev-parse", "-q", "--verify", git_ref])
+        .output()
+        .map_err(|err| TestRunnerError::GitCommand {
+            command: format!("git rev-parse -q --verify {git_ref}"),
+            detail: err.to_string(),
+        })?;
+    Ok(output.status.success())
+}
+
 fn run_git(dir: &Path, args: &[&str]) -> Result<String, TestRunnerError> {
+    let os_args: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
+    run_git_os(dir, &os_args)
+}
+
+fn run_git_os(dir: &Path, args: &[&OsStr]) -> Result<String, TestRunnerError> {
+    let display_cmd = args
+        .iter()
+        .map(|arg| arg.to_string_lossy())
+        .collect::<Vec<_>>()
+        .join(" ");
     let output = Command::new("git")
         .current_dir(dir)
         .args(args)
         .output()
         .map_err(|err| TestRunnerError::GitCommand {
-            command: format!("git {}", args.join(" ")),
+            command: format!("git {display_cmd}"),
             detail: err.to_string(),
         })?;
 
@@ -602,7 +725,7 @@ fn run_git(dir: &Path, args: &[&str]) -> Result<String, TestRunnerError> {
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     } else {
         Err(TestRunnerError::GitCommand {
-            command: format!("git {}", args.join(" ")),
+            command: format!("git {display_cmd}"),
             detail: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
         })
     }
@@ -611,6 +734,122 @@ fn run_git(dir: &Path, args: &[&str]) -> Result<String, TestRunnerError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::merge::plan::model::{Edge, EdgeSource, EdgeTarget, PrState, UnitKind};
+
+    #[derive(Debug, Default)]
+    struct FakeWorkspace {
+        base_tip: String,
+        current_tip: String,
+        merged_commits: Vec<String>,
+        all_merge_attempts: Vec<String>,
+        reset_to_commits: Vec<String>,
+        conflict_commits: BTreeSet<String>,
+        failing_commit_sets: Vec<BTreeSet<String>>,
+        fail_all_tests: bool,
+        cleaned_up: bool,
+    }
+
+    impl FakeWorkspace {
+        fn new(base_tip: &str) -> Self {
+            Self {
+                base_tip: base_tip.to_owned(),
+                current_tip: base_tip.to_owned(),
+                ..Self::default()
+            }
+        }
+    }
+
+    impl RepoTestWorkspace for FakeWorkspace {
+        fn reset_throwaway(&mut self, _base_ref: &str) -> Result<String, TestRunnerError> {
+            self.current_tip.clone_from(&self.base_tip);
+            self.merged_commits.clear();
+            Ok(self.base_tip.clone())
+        }
+
+        fn reset_to_commit(&mut self, commit: &str) -> Result<(), TestRunnerError> {
+            self.reset_to_commits.push(commit.to_owned());
+            self.current_tip = commit.to_owned();
+            if commit == self.base_tip {
+                self.merged_commits.clear();
+            } else if let Some(pos) = self.merged_commits.iter().position(|c| c == commit) {
+                self.merged_commits.truncate(pos + 1);
+            }
+            Ok(())
+        }
+
+        fn try_merge_commit(&mut self, commit: &str) -> Result<MergeTrialOutcome, TestRunnerError> {
+            self.all_merge_attempts.push(commit.to_owned());
+            if self.conflict_commits.contains(commit) {
+                return Ok(MergeTrialOutcome::Conflicted {
+                    files: vec!["shared.txt".to_owned()],
+                });
+            }
+            self.merged_commits.push(commit.to_owned());
+            self.current_tip = commit.to_owned();
+            Ok(MergeTrialOutcome::Merged {
+                commit: commit.to_owned(),
+            })
+        }
+
+        fn run_test_command(
+            &self,
+            _command: &str,
+            _caller_path: Option<&str>,
+        ) -> Result<bool, TestRunnerError> {
+            if self.fail_all_tests {
+                return Ok(false);
+            }
+            let active: BTreeSet<String> = self.merged_commits.iter().cloned().collect();
+            let failed = self
+                .failing_commit_sets
+                .iter()
+                .any(|bad| bad.is_subset(&active));
+            Ok(!failed)
+        }
+
+        fn cleanup(&mut self) -> Result<(), TestRunnerError> {
+            self.cleaned_up = true;
+            Ok(())
+        }
+    }
+
+    fn planned_pr(
+        repo: &str,
+        number: u64,
+        head_commit: &str,
+        unit: &PrRef,
+        outcome: PrOutcome,
+    ) -> PlannedPr {
+        PlannedPr {
+            pull_request: PrRef {
+                repository: repo.to_owned(),
+                number,
+            },
+            repository: repo.to_owned(),
+            number,
+            title: format!("PR #{number}"),
+            state: PrState::Open,
+            head_branch: format!("feat-{number}"),
+            head_commit: head_commit.to_owned(),
+            base_branch: "master".to_owned(),
+            stack: None,
+            unit: Some(unit.clone()),
+            gates: Vec::new(),
+            outcome,
+            waits_on: Vec::new(),
+        }
+    }
+
+    fn init_real_git_repo(dir: &Path) -> Result<String, Box<dyn std::error::Error>> {
+        let _ = run_git(dir, &["init", "-b", "master"])?;
+        let _ = run_git(dir, &["config", "user.name", "git-marshal-test"])?;
+        let _ = run_git(dir, &["config", "user.email", "test@local"])?;
+        std::fs::write(dir.join("conflict.txt"), "base\n")?;
+        let _ = run_git(dir, &["add", "conflict.txt"])?;
+        let _ = run_git(dir, &["commit", "-m", "chore: initial commit"])?;
+        let sha = run_git(dir, &["rev-parse", "HEAD"])?;
+        Ok(sha.trim().to_owned())
+    }
 
     #[test]
     fn bisects_failing_unit_within_budget() -> Result<(), Box<dyn std::error::Error>> {
@@ -640,6 +879,346 @@ mod tests {
         let outcome = bisect_failing_units(&units, 1, &mut |_| Ok(false))?;
         assert!(outcome.budget_exhausted);
         assert_eq!(outcome.tests_run, 1);
+        assert_eq!(outcome.failing_units.len(), 2);
+        assert!(outcome.failing_units.iter().all(|f| {
+            f.reason
+                .as_deref()
+                .is_some_and(|r| r.contains("budget exhausted"))
+        }));
+        Ok(())
+    }
+
+    #[test]
+    fn bisects_interaction_failure_between_passing_halves() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let units = vec![
+            PrRef::parse("nhooey/repo#1")?,
+            PrRef::parse("nhooey/repo#2")?,
+        ];
+        let outcome = bisect_failing_units(&units, 4, &mut |subset| Ok(subset.len() < 2))?;
+        assert!(!outcome.budget_exhausted);
+        assert_eq!(outcome.tests_run, 2);
+        assert_eq!(outcome.failing_units.len(), 2);
+        assert!(outcome.failing_units.iter().all(|f| {
+            f.reason
+                .as_deref()
+                .is_some_and(|r| r.contains("interaction failure"))
+        }));
+        Ok(())
+    }
+
+    #[test]
+    fn budget_exhausted_excludes_downstream_repo_dependents()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let pr_a1 = PrRef::parse("owner/repo-a#1")?;
+        let pr_a2 = PrRef::parse("owner/repo-a#2")?;
+        let pr_b1 = PrRef::parse("owner/repo-b#1")?;
+
+        let plan = MergePlan {
+            owner: "owner".to_owned(),
+            repositories: vec![
+                PlannedRepo {
+                    repository: "owner/repo-a".to_owned(),
+                    default_branch: Some("master".to_owned()),
+                    default_tip: Some("base-a".to_owned()),
+                    checkout: Some("/tmp/repo-a".to_owned()),
+                    checkout_error: None,
+                    units: vec![pr_a1.clone(), pr_a2.clone()],
+                },
+                PlannedRepo {
+                    repository: "owner/repo-b".to_owned(),
+                    default_branch: Some("master".to_owned()),
+                    default_tip: Some("base-b".to_owned()),
+                    checkout: Some("/tmp/repo-b".to_owned()),
+                    checkout_error: None,
+                    units: vec![pr_b1.clone()],
+                },
+            ],
+            units: vec![
+                Unit {
+                    unit: pr_a1.clone(),
+                    kind: UnitKind::Single,
+                    repository: "owner/repo-a".to_owned(),
+                    stack_id: None,
+                    pull_requests: vec![pr_a1.clone()],
+                    cut_at: None,
+                    below_cut: vec![pr_a1.clone()],
+                },
+                Unit {
+                    unit: pr_a2.clone(),
+                    kind: UnitKind::Single,
+                    repository: "owner/repo-a".to_owned(),
+                    stack_id: None,
+                    pull_requests: vec![pr_a2.clone()],
+                    cut_at: None,
+                    below_cut: vec![pr_a2.clone()],
+                },
+                Unit {
+                    unit: pr_b1.clone(),
+                    kind: UnitKind::Single,
+                    repository: "owner/repo-b".to_owned(),
+                    stack_id: None,
+                    pull_requests: vec![pr_b1.clone()],
+                    cut_at: None,
+                    below_cut: vec![pr_b1.clone()],
+                },
+            ],
+            edges: vec![Edge {
+                pull_request: pr_b1.clone(),
+                depends_on: pr_a1.clone(),
+                source: EdgeSource::DependsOn,
+                detail: None,
+                target: EdgeTarget::Listed,
+            }],
+            pull_requests: vec![
+                planned_pr("owner/repo-a", 1, "sha-a1", &pr_a1, PrOutcome::Ready),
+                planned_pr("owner/repo-a", 2, "sha-a2", &pr_a2, PrOutcome::Ready),
+                planned_pr("owner/repo-b", 1, "sha-b1", &pr_b1, PrOutcome::Ready),
+            ],
+            unlisted_pull_requests: Vec::new(),
+        };
+
+        let config = TestRunnerConfig {
+            test_command: "true".to_owned(),
+            max_tests: 1,
+            caller_path: None,
+        };
+
+        let results = run_plan_combined_tests(&plan, &config, |repo| {
+            let mut ws = FakeWorkspace::new("base");
+            if repo.repository == "owner/repo-a" {
+                ws.fail_all_tests = true;
+            }
+            Ok(ws)
+        })?;
+
+        assert_eq!(results.repositories.len(), 2);
+        let res_a = &results.repositories[0];
+        let res_b = &results.repositories[1];
+        assert_eq!(res_a.test, RepoTestStatus::Failed);
+        assert_eq!(res_a.test_failed.len(), 2);
+        assert_eq!(res_b.test, RepoTestStatus::NotRun);
+        assert!(res_b.tested_heads.is_empty());
+        assert!(res_b.combined.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn multi_pr_unit_conflict_rolls_back_earlier_pr_and_excludes_unit()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let pr1 = PrRef::parse("owner/repo#1")?;
+        let pr2 = PrRef::parse("owner/repo#2")?;
+        let pr3 = PrRef::parse("owner/repo#3")?;
+
+        let repo = PlannedRepo {
+            repository: "owner/repo".to_owned(),
+            default_branch: Some("master".to_owned()),
+            default_tip: Some("base".to_owned()),
+            checkout: Some("/tmp/repo".to_owned()),
+            checkout_error: None,
+            units: vec![pr1.clone(), pr3.clone()],
+        };
+        let plan = MergePlan {
+            owner: "owner".to_owned(),
+            repositories: vec![repo.clone()],
+            units: vec![
+                Unit {
+                    unit: pr1.clone(),
+                    kind: UnitKind::Chain,
+                    repository: "owner/repo".to_owned(),
+                    stack_id: None,
+                    pull_requests: vec![pr1.clone(), pr2.clone()],
+                    cut_at: None,
+                    below_cut: vec![pr1.clone(), pr2.clone()],
+                },
+                Unit {
+                    unit: pr3.clone(),
+                    kind: UnitKind::Single,
+                    repository: "owner/repo".to_owned(),
+                    stack_id: None,
+                    pull_requests: vec![pr3.clone()],
+                    cut_at: None,
+                    below_cut: vec![pr3.clone()],
+                },
+            ],
+            edges: Vec::new(),
+            pull_requests: vec![
+                planned_pr("owner/repo", 1, "sha-1", &pr1, PrOutcome::Ready),
+                planned_pr("owner/repo", 2, "sha-2", &pr1, PrOutcome::Ready),
+                planned_pr("owner/repo", 3, "sha-3", &pr3, PrOutcome::Ready),
+            ],
+            unlisted_pull_requests: Vec::new(),
+        };
+
+        let mut ws = FakeWorkspace::new("base");
+        ws.conflict_commits.insert("sha-2".to_owned());
+
+        let config = TestRunnerConfig {
+            test_command: "true".to_owned(),
+            max_tests: 4,
+            caller_path: None,
+        };
+        let result =
+            run_repository_combined_test(&repo, &plan, &BTreeSet::new(), &config, &mut ws)?;
+
+        assert_eq!(ws.reset_to_commits, vec!["base".to_owned()]);
+        assert_eq!(ws.merged_commits, vec!["sha-3".to_owned()]);
+        assert_eq!(result.test, RepoTestStatus::Passed);
+        assert_eq!(result.combined, vec![pr3.clone()]);
+        assert_eq!(result.tested_heads.len(), 1);
+        assert_eq!(result.tested_heads[0].pull_request, pr3);
+        assert_eq!(result.conflicts.len(), 1);
+        assert_eq!(result.conflicts[0].pull_request, pr2);
+        assert_eq!(result.conflicts[0].unit, Some(pr1));
+        Ok(())
+    }
+
+    #[test]
+    fn bisection_skips_non_ready_prs_in_below_cut() -> Result<(), Box<dyn std::error::Error>> {
+        let pr1 = PrRef::parse("owner/repo#1")?;
+        let pr2 = PrRef::parse("owner/repo#2")?;
+        let pr3 = PrRef::parse("owner/repo#3")?;
+
+        let repo = PlannedRepo {
+            repository: "owner/repo".to_owned(),
+            default_branch: Some("master".to_owned()),
+            default_tip: Some("base".to_owned()),
+            checkout: Some("/tmp/repo".to_owned()),
+            checkout_error: None,
+            units: vec![pr1.clone(), pr3.clone()],
+        };
+        let plan = MergePlan {
+            owner: "owner".to_owned(),
+            repositories: vec![repo.clone()],
+            units: vec![
+                Unit {
+                    unit: pr1.clone(),
+                    kind: UnitKind::Chain,
+                    repository: "owner/repo".to_owned(),
+                    stack_id: None,
+                    pull_requests: vec![pr1.clone(), pr2.clone()],
+                    cut_at: None,
+                    below_cut: vec![pr1.clone(), pr2.clone()],
+                },
+                Unit {
+                    unit: pr3.clone(),
+                    kind: UnitKind::Single,
+                    repository: "owner/repo".to_owned(),
+                    stack_id: None,
+                    pull_requests: vec![pr3.clone()],
+                    cut_at: None,
+                    below_cut: vec![pr3.clone()],
+                },
+            ],
+            edges: Vec::new(),
+            pull_requests: vec![
+                planned_pr("owner/repo", 1, "sha-1", &pr1, PrOutcome::Ready),
+                planned_pr("owner/repo", 2, "sha-waits", &pr1, PrOutcome::Waits),
+                planned_pr("owner/repo", 3, "sha-3", &pr3, PrOutcome::Ready),
+            ],
+            unlisted_pull_requests: Vec::new(),
+        };
+
+        let mut ws = FakeWorkspace::new("base");
+        ws.failing_commit_sets
+            .push(["sha-3".to_owned()].into_iter().collect());
+
+        let config = TestRunnerConfig {
+            test_command: "true".to_owned(),
+            max_tests: 4,
+            caller_path: None,
+        };
+        let result =
+            run_repository_combined_test(&repo, &plan, &BTreeSet::new(), &config, &mut ws)?;
+
+        assert_eq!(result.test, RepoTestStatus::Failed);
+        assert_eq!(result.test_failed.len(), 1);
+        assert_eq!(result.test_failed[0].unit, pr3);
+        assert!(
+            !ws.all_merge_attempts.iter().any(|sha| sha == "sha-waits"),
+            "bisection must not attempt to merge non-Ready PRs"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn git_worktree_workspace_missing_commit_errors_and_conflict_aborts()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let repo_dir = tempfile::tempdir()?;
+        let temp_root = tempfile::tempdir()?;
+        let base_sha = init_real_git_repo(repo_dir.path())?;
+
+        // Branch 1 modifies conflict.txt.
+        let _ = run_git(repo_dir.path(), &["checkout", "-b", "branch-a"])?;
+        std::fs::write(repo_dir.path().join("conflict.txt"), "branch-a\n")?;
+        let _ = run_git(repo_dir.path(), &["commit", "-am", "feat: branch a"])?;
+        let sha_a = run_git(repo_dir.path(), &["rev-parse", "HEAD"])?
+            .trim()
+            .to_owned();
+
+        // Branch 2 modifies conflict.txt differently from base.
+        let _ = run_git(repo_dir.path(), &["checkout", "-b", "branch-b", &base_sha])?;
+        std::fs::write(repo_dir.path().join("conflict.txt"), "branch-b\n")?;
+        let _ = run_git(repo_dir.path(), &["commit", "-am", "feat: branch b"])?;
+        let sha_b = run_git(repo_dir.path(), &["rev-parse", "HEAD"])?
+            .trim()
+            .to_owned();
+        let _ = run_git(repo_dir.path(), &["checkout", "master"])?;
+
+        let mut ws = GitWorktreeWorkspace::new(repo_dir.path(), temp_root.path(), "owner/repo")?;
+        let _ = ws.reset_throwaway(&base_sha)?;
+
+        // Missing commit SHA must return Err(GitCommand), NOT Ok(Conflicted).
+        let missing = ws.try_merge_commit("deadbeefdeadbeefdeadbeefdeadbeefdeadbeef");
+        assert!(
+            matches!(missing, Err(TestRunnerError::GitCommand { .. })),
+            "expected GitCommand error for missing SHA, got {missing:?}"
+        );
+
+        // Merging branch-a succeeds, then branch-b conflicts and aborts cleanly.
+        let first = ws.try_merge_commit(&sha_a)?;
+        assert!(matches!(first, MergeTrialOutcome::Merged { .. }));
+
+        let second = ws.try_merge_commit(&sha_b)?;
+        assert_eq!(
+            second,
+            MergeTrialOutcome::Conflicted {
+                files: vec!["conflict.txt".to_owned()]
+            }
+        );
+        assert!(!has_git_ref(ws.worktree_dir(), "MERGE_HEAD")?);
+
+        ws.cleanup()?;
+        Ok(())
+    }
+
+    #[test]
+    fn git_worktree_workspace_isolates_colliding_labels_and_cleans_up_on_drop()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let repo_dir = tempfile::tempdir()?;
+        let temp_root = tempfile::tempdir()?;
+        let base_sha = init_real_git_repo(repo_dir.path())?;
+
+        {
+            let mut ws1 =
+                GitWorktreeWorkspace::new(repo_dir.path(), temp_root.path(), "owner/a-b")?;
+            let mut ws2 =
+                GitWorktreeWorkspace::new(repo_dir.path(), temp_root.path(), "owner/a_b")?;
+            assert_ne!(ws1.worktree_dir(), ws2.worktree_dir());
+
+            let _ = ws1.reset_throwaway(&base_sha)?;
+            let _ = ws2.reset_throwaway(&base_sha)?;
+            assert!(ws1.worktree_dir().exists());
+            assert!(ws2.worktree_dir().exists());
+            // Intentionally drop without calling cleanup().
+        }
+
+        let worktrees = run_git(repo_dir.path(), &["worktree", "list", "--porcelain"])?;
+        let count = worktrees
+            .lines()
+            .filter(|line| line.starts_with("worktree "))
+            .count();
+        assert_eq!(count, 1, "expected only main worktree after drop");
         Ok(())
     }
 }
