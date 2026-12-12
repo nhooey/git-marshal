@@ -2,6 +2,7 @@
 //! dedicated `rerere` worktree, commit-message linting, pluggable
 //! `--on-lock-file` hook, bisection, and resumable JSONL journaling.
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -9,6 +10,7 @@ use git_marshal_core::commit::{CommitLintPolicy, lint_commit_message, parse_comm
 use git_marshal_core::journal::{JournalError, JournalFile};
 use git_marshal_core::stack::StackError;
 use jiff::Timestamp;
+use tempfile::TempDir;
 use thiserror::Error;
 
 use crate::stack::model::{
@@ -53,6 +55,8 @@ pub enum StackBuildError {
     Git { command: String, detail: String },
     #[error("hook command failed to spawn: {0}")]
     HookSpawn(String),
+    #[error("I/O error: {0}")]
+    Io(String),
 }
 
 /// Effect trait isolating worktree git operations, `rerere`, lock-file hooks,
@@ -408,10 +412,11 @@ fn build_one_layer<E: StackWorktreeEdge>(
 }
 
 /// Real [`StackWorktreeEdge`] operating in a dedicated git worktree with
-/// `rerere` enabled.
-#[derive(Debug, Clone)]
+/// `rerere` enabled per cherry-pick invocation.
+#[derive(Debug)]
 pub struct GitStackWorktreeEdge {
     repo_dir: PathBuf,
+    _temp_dir: Option<TempDir>,
     worktree_dir: PathBuf,
 }
 
@@ -422,35 +427,108 @@ impl GitStackWorktreeEdge {
     pub fn new(repo_dir: impl Into<PathBuf>, worktree_dir: impl Into<PathBuf>) -> Self {
         Self {
             repo_dir: repo_dir.into(),
+            _temp_dir: None,
             worktree_dir: worktree_dir.into(),
+        }
+    }
+
+    /// Creates an edge targeting `repo_dir` with an isolated temporary
+    /// worktree under the system temporary directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StackBuildError::Io`] if the temporary directory cannot be created.
+    pub fn new_temp(repo_dir: impl Into<PathBuf>) -> Result<Self, StackBuildError> {
+        let temp_dir = tempfile::Builder::new()
+            .prefix("git-marshal-stack-")
+            .tempdir()
+            .map_err(|err| StackBuildError::Io(err.to_string()))?;
+        let worktree_dir = temp_dir.path().join("wt");
+        Ok(Self {
+            repo_dir: repo_dir.into(),
+            _temp_dir: Some(temp_dir),
+            worktree_dir,
+        })
+    }
+
+    /// Creates an edge targeting `repo_dir` with an isolated temporary
+    /// worktree under `temp_root`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StackBuildError::Io`] if the temporary directory cannot be created.
+    pub fn new_temp_in(
+        repo_dir: impl Into<PathBuf>,
+        temp_root: &Path,
+    ) -> Result<Self, StackBuildError> {
+        let temp_dir = tempfile::Builder::new()
+            .prefix("git-marshal-stack-")
+            .tempdir_in(temp_root)
+            .map_err(|err| StackBuildError::Io(err.to_string()))?;
+        let worktree_dir = temp_dir.path().join("wt");
+        Ok(Self {
+            repo_dir: repo_dir.into(),
+            _temp_dir: Some(temp_dir),
+            worktree_dir,
+        })
+    }
+
+    /// Returns the path of the dedicated build worktree.
+    #[must_use]
+    pub fn worktree_dir(&self) -> &Path {
+        &self.worktree_dir
+    }
+
+    /// Removes the dedicated build worktree from git and disk.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StackBuildError::Git`] if `git worktree remove --force` fails.
+    pub fn cleanup(&mut self) -> Result<(), StackBuildError> {
+        if self.worktree_dir.exists() {
+            let _ = run_git_os(
+                &self.repo_dir,
+                &[
+                    OsStr::new("worktree"),
+                    OsStr::new("remove"),
+                    OsStr::new("--force"),
+                    self.worktree_dir.as_os_str(),
+                ],
+            )?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for GitStackWorktreeEdge {
+    fn drop(&mut self) {
+        if self.worktree_dir.exists() {
+            let _ = run_git_os(
+                &self.repo_dir,
+                &[
+                    OsStr::new("worktree"),
+                    OsStr::new("remove"),
+                    OsStr::new("--force"),
+                    self.worktree_dir.as_os_str(),
+                ],
+            );
         }
     }
 }
 
 impl StackWorktreeEdge for GitStackWorktreeEdge {
     fn prepare_worktree(&mut self, base_ref: &str) -> Result<String, StackBuildError> {
-        if self.worktree_dir.exists() {
-            let _ = run_git(
-                &self.repo_dir,
-                &[
-                    "worktree",
-                    "remove",
-                    "--force",
-                    &self.worktree_dir.display().to_string(),
-                ],
-            );
-        }
-        let _ = run_git(
+        self.cleanup()?;
+        let _ = run_git_os(
             &self.repo_dir,
             &[
-                "worktree",
-                "add",
-                "--detach",
-                &self.worktree_dir.display().to_string(),
-                base_ref,
+                OsStr::new("worktree"),
+                OsStr::new("add"),
+                OsStr::new("--detach"),
+                self.worktree_dir.as_os_str(),
+                OsStr::new(base_ref),
             ],
         )?;
-        let _ = run_git(&self.worktree_dir, &["config", "rerere.enabled", "true"])?;
         let oid = run_git(&self.worktree_dir, &["rev-parse", "HEAD"])?;
         Ok(oid.trim().to_owned())
     }
@@ -473,10 +551,10 @@ impl StackWorktreeEdge for GitStackWorktreeEdge {
     ) -> Result<CherryPickOutcome, StackBuildError> {
         let output = Command::new("git")
             .current_dir(&self.worktree_dir)
-            .args(["cherry-pick", source_ref])
+            .args(["-c", "rerere.enabled=true", "cherry-pick", source_ref])
             .output()
             .map_err(|err| StackBuildError::Git {
-                command: format!("git cherry-pick {source_ref}"),
+                command: format!("git -c rerere.enabled=true cherry-pick {source_ref}"),
                 detail: err.to_string(),
             })?;
 
@@ -490,8 +568,11 @@ impl StackWorktreeEdge for GitStackWorktreeEdge {
         }
 
         let stderr = String::from_utf8_lossy(&output.stderr);
+        let has_cherry_pick_head = has_git_ref(&self.worktree_dir, "CHERRY_PICK_HEAD")?;
         if stderr.contains("previous cherry-pick is now empty") {
-            let _ = run_git(&self.worktree_dir, &["cherry-pick", "--abort"]);
+            if has_cherry_pick_head {
+                let _ = run_git(&self.worktree_dir, &["cherry-pick", "--abort"])?;
+            }
             return Ok(CherryPickOutcome::Empty);
         }
 
@@ -506,7 +587,25 @@ impl StackWorktreeEdge for GitStackWorktreeEdge {
             .filter(|l| !l.is_empty())
             .map(str::to_owned)
             .collect();
-        let _ = run_git(&self.worktree_dir, &["cherry-pick", "--abort"]);
+
+        if !has_cherry_pick_head && files.is_empty() {
+            let trimmed_stderr = stderr.trim().to_owned();
+            let detail = if trimmed_stderr.is_empty() {
+                String::from_utf8_lossy(&output.stdout).trim().to_owned()
+            } else {
+                trimmed_stderr
+            };
+            return Err(StackBuildError::Git {
+                command: format!("git -c rerere.enabled=true cherry-pick {source_ref}"),
+                detail,
+            });
+        }
+
+        if has_cherry_pick_head {
+            let _ = run_git(&self.worktree_dir, &["cherry-pick", "--abort"])?;
+        } else {
+            let _ = run_git(&self.worktree_dir, &["cherry-pick", "--abort"]);
+        }
         Ok(CherryPickOutcome::Conflict { files })
     }
 
@@ -545,7 +644,10 @@ impl StackWorktreeEdge for GitStackWorktreeEdge {
                 .trim()
                 .to_owned()));
         }
-        let status = run_git(&self.worktree_dir, &["status", "--porcelain"])?;
+        let status = run_git(
+            &self.worktree_dir,
+            &["status", "--porcelain", "--untracked-files=no"],
+        )?;
         if !status.trim().is_empty() {
             let _ = run_git(&self.worktree_dir, &["add", "-u"])?;
             let _ = run_git(&self.worktree_dir, &["commit", "--amend", "--no-edit"])?;
@@ -575,13 +677,35 @@ impl StackWorktreeEdge for GitStackWorktreeEdge {
     }
 }
 
+fn has_git_ref(dir: &Path, git_ref: &str) -> Result<bool, StackBuildError> {
+    let output = Command::new("git")
+        .current_dir(dir)
+        .args(["rev-parse", "-q", "--verify", git_ref])
+        .output()
+        .map_err(|err| StackBuildError::Git {
+            command: format!("git rev-parse -q --verify {git_ref}"),
+            detail: err.to_string(),
+        })?;
+    Ok(output.status.success())
+}
+
 fn run_git(dir: &Path, args: &[&str]) -> Result<String, StackBuildError> {
+    let os_args: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
+    run_git_os(dir, &os_args)
+}
+
+fn run_git_os(dir: &Path, args: &[&OsStr]) -> Result<String, StackBuildError> {
+    let display_cmd = args
+        .iter()
+        .map(|arg| arg.to_string_lossy())
+        .collect::<Vec<_>>()
+        .join(" ");
     let output = Command::new("git")
         .current_dir(dir)
         .args(args)
         .output()
         .map_err(|err| StackBuildError::Git {
-            command: format!("git {}", args.join(" ")),
+            command: format!("git {display_cmd}"),
             detail: err.to_string(),
         })?;
 
@@ -589,8 +713,115 @@ fn run_git(dir: &Path, args: &[&str]) -> Result<String, StackBuildError> {
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     } else {
         Err(StackBuildError::Git {
-            command: format!("git {}", args.join(" ")),
+            command: format!("git {display_cmd}"),
             detail: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn init_real_git_repo(dir: &Path) -> Result<String, Box<dyn std::error::Error>> {
+        let _ = run_git(dir, &["init", "-b", "master"])?;
+        let _ = run_git(dir, &["config", "user.name", "git-marshal-test"])?;
+        let _ = run_git(dir, &["config", "user.email", "test@local"])?;
+        std::fs::write(dir.join("tracked.txt"), "initial\n")?;
+        let _ = run_git(dir, &["add", "tracked.txt"])?;
+        let _ = run_git(dir, &["commit", "-m", "chore: initial commit"])?;
+        let sha = run_git(dir, &["rev-parse", "HEAD"])?;
+        Ok(sha.trim().to_owned())
+    }
+
+    #[test]
+    fn git_stack_worktree_edge_isolates_repos_and_cleans_up_on_drop()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let repo_a = tempfile::tempdir()?;
+        let repo_b = tempfile::tempdir()?;
+        let temp_root = tempfile::tempdir()?;
+        let base_a = init_real_git_repo(repo_a.path())?;
+        let base_b = init_real_git_repo(repo_b.path())?;
+
+        {
+            let mut edge_a = GitStackWorktreeEdge::new_temp_in(repo_a.path(), temp_root.path())?;
+            let mut edge_b = GitStackWorktreeEdge::new_temp_in(repo_b.path(), temp_root.path())?;
+            assert_ne!(edge_a.worktree_dir(), edge_b.worktree_dir());
+
+            let oid_a = edge_a.prepare_worktree("master")?;
+            let oid_b = edge_b.prepare_worktree("master")?;
+            assert_eq!(oid_a, base_a);
+            assert_eq!(oid_b, base_b);
+            assert!(edge_a.worktree_dir().exists());
+            assert!(edge_b.worktree_dir().exists());
+            // Drop both edges without explicit cleanup().
+        }
+
+        for repo in [repo_a.path(), repo_b.path()] {
+            let worktrees = run_git(repo, &["worktree", "list", "--porcelain"])?;
+            let count = worktrees
+                .lines()
+                .filter(|line| line.starts_with("worktree "))
+                .count();
+            assert_eq!(count, 1, "expected only main worktree after drop");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn git_stack_worktree_edge_invalid_ref_errors_without_mutating_rerere_config()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let repo = tempfile::tempdir()?;
+        let temp_root = tempfile::tempdir()?;
+        let _ = init_real_git_repo(repo.path())?;
+
+        let mut edge = GitStackWorktreeEdge::new_temp_in(repo.path(), temp_root.path())?;
+        let _ = edge.prepare_worktree("master")?;
+
+        // Main repo's .git/config must not have rerere.enabled mutated.
+        let rerere_cfg = Command::new("git")
+            .current_dir(repo.path())
+            .args(["config", "--local", "--get", "rerere.enabled"])
+            .output()?;
+        assert!(
+            !rerere_cfg.status.success(),
+            "prepare_worktree must not mutate local rerere.enabled"
+        );
+
+        // Invalid ref must return Err(StackBuildError::Git), not Ok(Conflict).
+        let err = edge.cherry_pick_single("deadbeefdeadbeefdeadbeefdeadbeefdeadbeef");
+        assert!(
+            matches!(err, Err(StackBuildError::Git { .. })),
+            "expected Git error for invalid ref, got {err:?}"
+        );
+
+        edge.cleanup()?;
+        Ok(())
+    }
+
+    #[test]
+    fn git_stack_worktree_edge_on_lock_file_ignores_untracked_files()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let repo = tempfile::tempdir()?;
+        let temp_root = tempfile::tempdir()?;
+        let base_sha = init_real_git_repo(repo.path())?;
+
+        let mut edge = GitStackWorktreeEdge::new_temp_in(repo.path(), temp_root.path())?;
+        let _ = edge.prepare_worktree("master")?;
+
+        // Hook creates only an untracked file -> commit must not be amended.
+        let oid_after_untracked = edge
+            .run_on_lock_file("echo scratch > untracked.tmp")?
+            .map_err(|msg| format!("unexpected hook error: {msg}"))?;
+        assert_eq!(oid_after_untracked, base_sha);
+
+        // Hook modifies a tracked file -> commit IS amended with the new content.
+        let oid_after_tracked = edge
+            .run_on_lock_file("echo updated > tracked.txt")?
+            .map_err(|msg| format!("unexpected hook error: {msg}"))?;
+        assert_ne!(oid_after_tracked, base_sha);
+
+        edge.cleanup()?;
+        Ok(())
     }
 }

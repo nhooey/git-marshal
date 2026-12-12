@@ -1440,11 +1440,16 @@ fn run_stack_build(
     let prior_state = replay_stack_journal(&prior_entries);
 
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let wt_dir = worktree.map_or_else(
-        || std::env::temp_dir().join("git-marshal-stack-worktree"),
-        Path::to_path_buf,
-    );
-    let mut edge = GitStackWorktreeEdge::new(&cwd, &wt_dir);
+    let mut edge = match worktree {
+        Some(path) => GitStackWorktreeEdge::new(&cwd, path),
+        None => match GitStackWorktreeEdge::new_temp(&cwd) {
+            Ok(edge) => edge,
+            Err(err) => {
+                eprintln!("{err}");
+                return 2;
+            }
+        },
+    };
 
     let config = StackBuildConfig {
         test_command: test_command.map(str::to_owned),
@@ -2006,11 +2011,7 @@ fn run_merge_test(
             .checkout
             .as_deref()
             .ok_or_else(|| TestRunnerError::MissingCheckout(repo.repository.clone()))?;
-        Ok(GitWorktreeWorkspace::new(
-            checkout,
-            &temp_root,
-            &repo.repository,
-        ))
+        GitWorktreeWorkspace::new(checkout, &temp_root, &repo.repository)
     }) {
         Ok(results) => print_json(&results),
         Err(err) => {
