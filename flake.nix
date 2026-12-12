@@ -55,42 +55,41 @@
         }:
         let
           craneLib = inputs.crane.mkLib pkgs;
-          workspaceVersion = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).workspace.package.version;
+          workspaceVersion = (lib.importTOML ./Cargo.toml).workspace.package.version;
+
+          src = lib.fileset.toSource {
+            root = ./.;
+            fileset = lib.fileset.unions [
+              (craneLib.fileset.commonCargoSources ./.)
+              (lib.fileset.fileFilter (file: file.hasExt "yaml") ./crates)
+              ./crates/git-marshal/tests/fixtures
+            ];
+          };
 
           commonArgs = {
+            inherit src;
             pname = "git-marshal-workspace";
             version = workspaceVersion;
-            src = lib.cleanSourceWith {
-              src = ./.;
-              filter =
-                path: type:
-                (craneLib.filterCargoSources path type)
-                || (lib.hasInfix "/tests/fixtures/" path)
-                || (lib.hasSuffix ".yaml" path);
-            };
             strictDeps = true;
           };
 
           cargoArtifacts = craneLib.buildDepsOnly commonArgs;
+          withArtifacts = commonArgs // {
+            inherit cargoArtifacts;
+          };
 
-          buildBinary =
-            {
-              pname,
-              description,
-            }:
-            craneLib.buildPackage (
-              commonArgs
-              // {
-                inherit pname cargoArtifacts;
-                cargoExtraArgs = "--package ${pname}";
-                doCheck = false;
-                meta = {
-                  inherit description;
-                  license = lib.licenses.asl20;
-                  mainProgram = pname;
-                };
-              }
-            );
+          gitMarshal = craneLib.buildPackage (
+            withArtifacts
+            // {
+              pname = "git-marshal";
+              doCheck = false;
+              meta = {
+                description = "Pull request, stack, and merge-train tooling";
+                license = lib.licenses.asl20;
+                mainProgram = "git-marshal";
+              };
+            }
+          );
         in
         {
           _module.args.cargoWorkspace = {
@@ -99,14 +98,12 @@
               workspaceVersion
               commonArgs
               cargoArtifacts
+              withArtifacts
               ;
           };
 
           packages = {
-            git-marshal = buildBinary {
-              pname = "git-marshal";
-              description = "Pull request, stack, and merge-train tooling";
-            };
+            git-marshal = gitMarshal;
             default = config.packages.git-marshal;
           };
         };

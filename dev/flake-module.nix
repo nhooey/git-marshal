@@ -36,18 +36,17 @@
           version = cargoWorkspace.workspaceVersion;
         };
 
-        crate-tests = cargoWorkspace.craneLib.cargoTest (
-          cargoWorkspace.commonArgs
+        crate-tests = cargoWorkspace.craneLib.cargoNextest (
+          cargoWorkspace.withArtifacts
           // {
-            inherit (cargoWorkspace) cargoArtifacts;
+            cargoNextestExtraArgs = "--no-fail-fast";
             nativeCheckInputs = [ pkgs.git ];
           }
         );
 
         crate-clippy = cargoWorkspace.craneLib.cargoClippy (
-          cargoWorkspace.commonArgs
+          cargoWorkspace.withArtifacts
           // {
-            inherit (cargoWorkspace) cargoArtifacts;
             cargoClippyExtraArgs = "--all-targets -- --deny warnings";
           }
         );
@@ -88,6 +87,7 @@
           plansPkg
           pkgs.babashka
           pkgs.cargo
+          pkgs.cargo-nextest
           pkgs.clippy
           pkgs.git
           pkgs.rustc
