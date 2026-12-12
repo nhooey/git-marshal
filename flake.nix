@@ -11,22 +11,7 @@
 
     systems.url = "github:nix-systems/default";
 
-    # `agent-skills-nix` is the builder library, not a skill — it provides the
-    # `flakeModules.devshellSkills` flake-parts module that wires the dev-shell
-    # skill set in below. The skill sources live only in `skills-devshell/`'s
-    # lock, invoked at runtime by the dev shell so this root flake carries zero
-    # skill source inputs.
-    agent-skills-nix = {
-      url = "github:nhooey/agent-skills-nix";
-      inputs.nixpkgs.follows = "nixpkgs";
-    };
-
     crane.url = "github:ipetkov/crane";
-
-    treefmt-nix = {
-      url = "github:numtide/treefmt-nix";
-      inputs.nixpkgs.follows = "nixpkgs";
-    };
   };
 
   outputs =
@@ -38,15 +23,27 @@
     flake-parts.lib.mkFlake { inherit inputs; } {
       systems = import systems;
 
+      # Partition development-only outputs (`checks`, `devShells`, `formatter`)
+      # into `./dev`, keeping `agent-skills-nix`, `declarative-plans`,
+      # `document-skills`, and `treefmt-nix` out of the root `flake.lock` for
+      # downstream consumers.
       imports = [
-        inputs.agent-skills-nix.flakeModules.devshellSkills
-        inputs.treefmt-nix.flakeModule
+        inputs.flake-parts.flakeModules.partitions
       ];
 
-      # numtide/devshell installs its launcher as $DEVSHELL_DIR/bin/<name>,
-      # so the name must not shadow `git-marshal`.
-      agent-skills-nix.devshellSkills = {
-        name = "git-marshal-dev";
+      partitionedAttrs = {
+        checks = "dev";
+        devShells = "dev";
+        formatter = "dev";
+      };
+
+      partitions.dev = {
+        extraInputsFlake = ./dev;
+        module = {
+          imports = [
+            ./dev/flake-module.nix
+          ];
+        };
       };
 
       perSystem =
@@ -93,55 +90,21 @@
             );
         in
         {
+          _module.args.cargoWorkspace = {
+            inherit
+              craneLib
+              workspaceVersion
+              commonArgs
+              cargoArtifacts
+              ;
+          };
+
           packages = {
             git-marshal = buildBinary {
               pname = "git-marshal";
               description = "Pull request, stack, and merge-train tooling";
             };
             default = config.packages.git-marshal;
-          };
-
-          checks = {
-            package = config.packages.default;
-
-            package-runs = pkgs.testers.testVersion {
-              package = config.packages.git-marshal;
-              version = workspaceVersion;
-            };
-
-            crate-tests = craneLib.cargoTest (
-              commonArgs
-              // {
-                inherit cargoArtifacts;
-                nativeCheckInputs = [ pkgs.git ];
-              }
-            );
-
-            crate-clippy = craneLib.cargoClippy (
-              commonArgs
-              // {
-                inherit cargoArtifacts;
-                cargoClippyExtraArgs = "--all-targets -- --deny warnings";
-              }
-            );
-          };
-
-          treefmt = {
-            projectRootFile = "flake.nix";
-            programs = {
-              nixfmt.enable = true;
-              rustfmt.enable = true;
-            };
-          };
-
-          devshells.default = {
-            packages = [
-              pkgs.cargo
-              pkgs.clippy
-              pkgs.git
-              pkgs.rustc
-              pkgs.rustfmt
-            ];
           };
         };
     };
