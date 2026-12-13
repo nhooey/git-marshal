@@ -219,6 +219,42 @@ impl LocalRepo {
         base_rev: &str,
         head_rev: &str,
     ) -> Result<Vec<RangeCommit>, GitError> {
+        self.walk_commit_ids(base_rev, head_rev)?
+            .into_iter()
+            .map(|id| self.read_commit(id))
+            .collect()
+    }
+
+    /// Reads `(sha, raw_message)` pairs for all commits reachable from
+    /// `head_rev` but not from `base_rev`, ordered oldest-first.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GitError::ResolveRevision`] or [`GitError::Graph`] if either
+    /// revision cannot be resolved or traversed.
+    pub fn read_raw_commit_range(
+        &self,
+        base_rev: &str,
+        head_rev: &str,
+    ) -> Result<Vec<(String, String)>, GitError> {
+        self.walk_commit_ids(base_rev, head_rev)?
+            .into_iter()
+            .map(|id| {
+                let commit = self
+                    .repo
+                    .find_commit(id)
+                    .map_err(|err| GitError::Graph(err.to_string()))?;
+                let raw_message = commit.message_raw_sloppy().to_str_lossy().into_owned();
+                Ok((id.to_string(), raw_message))
+            })
+            .collect()
+    }
+
+    fn walk_commit_ids(
+        &self,
+        base_rev: &str,
+        head_rev: &str,
+    ) -> Result<Vec<gix::ObjectId>, GitError> {
         let base_id = self.resolve_commit_id(base_rev)?;
         let head_id = self.resolve_commit_id(head_rev)?;
 
@@ -246,11 +282,7 @@ impl LocalRepo {
             .collect();
 
         // `rev_walk` yields newest-first; reverse to return oldest-first.
-        walk_ids
-            .into_iter()
-            .rev()
-            .map(|id| self.read_commit(id))
-            .collect()
+        Ok(walk_ids.into_iter().rev().collect())
     }
 
     fn is_ancestor(

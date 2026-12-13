@@ -297,7 +297,7 @@ fn evaluate_message_format_gate(pr: &PrFacts) -> GateRow {
         );
     }
 
-    let policy = CommitLintPolicy::default();
+    let policy = CommitLintPolicy::skill();
     let title_len = pr.title.chars().count();
     let title_offence = (title_len > policy.max_subject_chars).then(|| MessageOffence {
         problem: "title-too-long".to_owned(),
@@ -355,6 +355,29 @@ fn violation_to_offence(commit_sha: &str, violation: CommitViolation) -> Message
         CommitViolation::BodyLineTooLong { line, actual, max } => (
             "line-too-long",
             format!("line {line} is {actual} chars (max {max})"),
+        ),
+        CommitViolation::HardWrappedBody(v) => (
+            "hard-wrapped-body",
+            format!(
+                "body line {} -> {} is hard-wrapped mid-sentence",
+                v.line, v.next_line
+            ),
+        ),
+        CommitViolation::InvalidConventionalSubject => (
+            "invalid-conventional-subject",
+            "subject does not match Conventional Commits format".to_owned(),
+        ),
+        CommitViolation::LowercaseSubject => (
+            "lowercase-subject",
+            "subject starts with a lowercase letter".to_owned(),
+        ),
+        CommitViolation::BareCodeToken { token } => (
+            "bare-code-token",
+            format!("bare code token `{token}` outside backticks"),
+        ),
+        CommitViolation::NarrationFiller { phrase } => (
+            "narration-filler",
+            format!("narration filler \"{phrase}\" in commit body"),
         ),
         CommitViolation::DisallowedMultiCommitReason { reason } => (
             "disallowed-multi-commit",

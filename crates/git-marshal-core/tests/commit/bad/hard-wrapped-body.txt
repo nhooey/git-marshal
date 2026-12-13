@@ -1,0 +1,4 @@
+Add commit-message linter
+
+This paragraph is manually wrapped at seventy-two columns across two
+lines without ending a sentence.

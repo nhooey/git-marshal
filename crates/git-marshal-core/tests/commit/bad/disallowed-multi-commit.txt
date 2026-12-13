@@ -1,0 +1,3 @@
+Split commit-message linter
+
+Multi-commit: wip-checkpoint

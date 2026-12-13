@@ -1,5 +1,7 @@
 //! Pure GitHub Flavored Markdown (GFM) AST utilities powered by `comrak`.
 
+use std::collections::BTreeSet;
+
 use comrak::nodes::{AstNode, NodeLink, NodeValue};
 use comrak::{Arena, Options, format_commonmark, parse_document};
 
@@ -154,6 +156,108 @@ pub fn render_pull_request_body(
         (None, Some(foot)) => foot,
         (None, None) => String::new(),
     }
+}
+
+/// Returns 1-based line numbers within `markdown` that belong to fenced or
+/// indented code blocks, GFM tables, HTML blocks, or standalone URL /
+/// link-reference definition lines.
+#[must_use]
+pub fn non_prose_line_numbers(markdown: &str) -> BTreeSet<usize> {
+    let arena = Arena::new();
+    let options = gfm_options();
+    let root = parse_document(&arena, markdown, &options);
+
+    let mut lines = BTreeSet::new();
+    collect_non_prose_lines(root, &mut lines);
+
+    for (idx, line) in markdown.replace("\r\n", "\n").lines().enumerate() {
+        let trimmed = line.trim();
+        if is_standalone_url_or_ref_def(trimmed) {
+            lines.insert(idx + 1);
+        }
+    }
+
+    lines
+}
+
+/// Extracts plain prose text segments from `markdown` using the `comrak` GFM
+/// AST, skipping code blocks, inline code spans, links/autolinks, images,
+/// tables, and raw HTML.
+#[must_use]
+pub fn extract_prose_text_segments(markdown: &str) -> Vec<String> {
+    let arena = Arena::new();
+    let options = gfm_options();
+    let root = parse_document(&arena, markdown, &options);
+
+    let mut segments = Vec::new();
+    collect_prose_segments(root, &mut segments);
+    segments
+}
+
+fn collect_non_prose_lines<'a>(node: &'a AstNode<'a>, out: &mut BTreeSet<usize>) {
+    let data = node.data.borrow();
+    if matches!(
+        data.value,
+        NodeValue::CodeBlock(_) | NodeValue::Table(_) | NodeValue::HtmlBlock(_)
+    ) {
+        let start = data.sourcepos.start.line;
+        let end = data.sourcepos.end.line;
+        if start > 0 && end >= start {
+            out.extend(start..=end);
+        }
+        return;
+    }
+    drop(data);
+
+    for child in node.children() {
+        collect_non_prose_lines(child, out);
+    }
+}
+
+fn collect_prose_segments<'a>(node: &'a AstNode<'a>, out: &mut Vec<String>) {
+    let data = node.data.borrow();
+    if matches!(
+        data.value,
+        NodeValue::CodeBlock(_)
+            | NodeValue::Code(_)
+            | NodeValue::Link(_)
+            | NodeValue::Image(_)
+            | NodeValue::Table(_)
+            | NodeValue::HtmlBlock(_)
+            | NodeValue::HtmlInline(_)
+    ) {
+        return;
+    }
+    if let NodeValue::Text(text) = &data.value {
+        if !text.is_empty() {
+            out.push(text.clone());
+        }
+        return;
+    }
+    drop(data);
+
+    for child in node.children() {
+        collect_prose_segments(child, out);
+    }
+}
+
+fn is_standalone_url_or_ref_def(trimmed: &str) -> bool {
+    if trimmed.starts_with("http://")
+        || trimmed.starts_with("https://")
+        || trimmed.starts_with("<http://")
+        || trimmed.starts_with("<https://")
+    {
+        return !trimmed.chars().any(char::is_whitespace);
+    }
+
+    let Some(rest) = trimmed.strip_prefix('[') else {
+        return false;
+    };
+    let Some((_, after)) = rest.split_once("]:") else {
+        return false;
+    };
+    let target = after.trim_start();
+    target.starts_with("http://") || target.starts_with("https://") || target.starts_with('<')
 }
 
 fn gfm_options() -> Options<'static> {

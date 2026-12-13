@@ -2,6 +2,52 @@
 
 use std::collections::BTreeSet;
 
+use crate::gfm;
+
+const CONVENTIONAL_TYPES: &[&str] = &[
+    "feat", "fix", "docs", "refactor", "chore", "test", "perf", "build", "ci", "style", "revert",
+];
+
+const KNOWN_CODE_EXTENSIONS: &[&str] = &[
+    "rs", "toml", "nix", "md", "txt", "json", "yaml", "yml", "sh", "py", "ts", "js", "lock", "c",
+    "h", "go", "java", "rb", "sql", "html", "css",
+];
+
+const NARRATION_FILLER_PHRASES: &[&str] = &[
+    "this commit",
+    "this pr",
+    "this pull request",
+    "this change",
+    "this patch",
+    "in this commit",
+    "as requested",
+    "i have",
+    "i've",
+    "i added",
+    "i updated",
+    "i fixed",
+    "i changed",
+    "i removed",
+    "i refactored",
+    "we have",
+    "we've",
+    "we added",
+    "we updated",
+    "we fixed",
+    "we changed",
+    "we removed",
+    "we refactored",
+];
+
+/// Enforcement level for a [`CommitViolation`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ViolationSeverity {
+    /// Rejects the commit or range (non-zero exit).
+    Block,
+    /// Emits a style reminder without blocking unless strict mode is enabled.
+    Remind,
+}
+
 /// A single git trailer (`Key: value`) parsed from the trailing paragraph of a
 /// commit message.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -25,6 +71,10 @@ pub struct CommitLintPolicy {
     pub max_subject_chars: usize,
     pub max_body_line_chars: Option<usize>,
     pub allow_trailing_period: bool,
+    pub check_hard_wrap: bool,
+    pub conventional_commits: bool,
+    pub check_reminders: bool,
+    pub fixup_severity: ViolationSeverity,
     pub allowed_multi_commit_reasons: BTreeSet<String>,
 }
 
@@ -34,10 +84,68 @@ impl Default for CommitLintPolicy {
             max_subject_chars: 72,
             max_body_line_chars: Some(72),
             allow_trailing_period: false,
+            check_hard_wrap: false,
+            conventional_commits: false,
+            check_reminders: false,
+            fixup_severity: ViolationSeverity::Block,
             allowed_multi_commit_reasons: ["refactor-split", "vendored-import", "run-snapshot"]
                 .into_iter()
                 .map(str::to_owned)
                 .collect(),
+        }
+    }
+}
+
+impl CommitLintPolicy {
+    /// Unified commit-message policy shared by merge gates, `stack build`,
+    /// `sync`, `commit-msg`, and `check-commits`.
+    ///
+    /// Leaves body line length unbounded (`max_body_line_chars: None`) and
+    /// enables mechanical hard-wrap detection via [`detect_hard_wrapped_lines`].
+    #[must_use]
+    pub fn skill() -> Self {
+        Self {
+            max_subject_chars: 72,
+            max_body_line_chars: None,
+            allow_trailing_period: false,
+            check_hard_wrap: true,
+            conventional_commits: false,
+            check_reminders: false,
+            fixup_severity: ViolationSeverity::Block,
+            allowed_multi_commit_reasons: ["refactor-split", "vendored-import", "run-snapshot"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+        }
+    }
+
+    /// Returns a copy of this policy with Conventional Commits enforcement
+    /// enabled or disabled.
+    #[must_use]
+    pub fn with_conventional_commits(self, enabled: bool) -> Self {
+        Self {
+            conventional_commits: enabled,
+            ..self
+        }
+    }
+
+    /// Returns a copy of this policy with non-blocking style reminders enabled
+    /// or disabled.
+    #[must_use]
+    pub fn with_reminders(self, enabled: bool) -> Self {
+        Self {
+            check_reminders: enabled,
+            ..self
+        }
+    }
+
+    /// Returns a copy of this policy with the severity of `fixup!`/`squash!`/
+    /// `amend!` prefixes set to `severity`.
+    #[must_use]
+    pub fn with_fixup_severity(self, severity: ViolationSeverity) -> Self {
+        Self {
+            fixup_severity: severity,
+            ..self
         }
     }
 }
@@ -60,10 +168,161 @@ pub enum CommitViolation {
         actual: usize,
         max: usize,
     },
+    HardWrappedBody(HardWrapViolation),
+    InvalidConventionalSubject,
+    LowercaseSubject,
+    BareCodeToken {
+        token: String,
+    },
+    NarrationFiller {
+        phrase: String,
+    },
     DisallowedMultiCommitReason {
         reason: String,
     },
     DuplicateMultiCommitTrailer,
+}
+
+impl CommitViolation {
+    /// Returns whether this violation blocks or reminds under `policy`.
+    #[must_use]
+    pub const fn severity(&self, policy: &CommitLintPolicy) -> ViolationSeverity {
+        match self {
+            Self::EmptySubject
+            | Self::SubjectTooLong { .. }
+            | Self::SubjectTrailingPeriod
+            | Self::MissingBlankSeparator
+            | Self::BodyLineTooLong { .. }
+            | Self::HardWrappedBody(_)
+            | Self::InvalidConventionalSubject
+            | Self::DisallowedMultiCommitReason { .. }
+            | Self::DuplicateMultiCommitTrailer => ViolationSeverity::Block,
+            Self::FixupOrSquashPrefix { .. } => policy.fixup_severity,
+            Self::LowercaseSubject | Self::BareCodeToken { .. } | Self::NarrationFiller { .. } => {
+                ViolationSeverity::Remind
+            }
+        }
+    }
+
+    /// Formats this violation using the uniform `git-hygiene-and-workflows`
+    /// diagnostic template:
+    /// ``commit-msg (`git-hygiene-and-workflows`): <finding>; <why>. <Do instead>.``
+    #[must_use]
+    pub fn format_skill_message(&self) -> String {
+        let body = self.diagnostic_detail();
+        format!("commit-msg (`git-hygiene-and-workflows`): {body}")
+    }
+
+    /// Formats this violation for a specific commit SHA in a range check.
+    #[must_use]
+    pub fn format_skill_message_for_commit(&self, short_sha: &str) -> String {
+        let body = self.diagnostic_detail();
+        format!("commit-msg (`git-hygiene-and-workflows`): [{short_sha}] {body}")
+    }
+
+    fn diagnostic_detail(&self) -> String {
+        match self {
+            Self::EmptySubject => {
+                "subject is empty; every commit needs a concise summary line. Write an imperative subject under 72 characters.".to_owned()
+            }
+            Self::SubjectTooLong { actual, max } => format!(
+                "subject is {actual} chars (max {max}); long subjects truncate in git log and GitHub UI. Tighten the subject to {max} characters or fewer."
+            ),
+            Self::SubjectTrailingPeriod => {
+                "subject ends with a period; commit subjects are titles, not sentences. Remove the trailing period.".to_owned()
+            }
+            Self::FixupOrSquashPrefix { prefix } => format!(
+                "subject starts with `{prefix}`; temporary autosquash commits must not land on shared branches. Squash it with `git rebase --autosquash` before pushing."
+            ),
+            Self::MissingBlankSeparator => {
+                "missing blank line after subject; git tools treat line 2 as part of the subject without a separator. Insert an empty line between the subject and body.".to_owned()
+            }
+            Self::BodyLineTooLong { line, actual, max } => format!(
+                "body line {line} is {actual} chars (max {max}); line exceeds the configured body column limit. Shorten or split the line to {max} characters or fewer."
+            ),
+            Self::HardWrappedBody(violation) => format!(
+                "hard-wrapped body prose at body line {} -> {}; manual mid-sentence line breaks render poorly in GitHub PR bodies. Unwrap paragraphs onto a single line each or write one sentence per line.",
+                violation.line, violation.next_line
+            ),
+            Self::InvalidConventionalSubject => {
+                "subject does not match Conventional Commits format; `Conventional commits: on` is enabled for this repository. Prefix the subject with `type(scope)!: description` (for example `feat(cli): add check-commits`).".to_owned()
+            }
+            Self::LowercaseSubject => {
+                "subject starts with a lowercase letter without a Conventional Commits prefix; non-Conventional subjects use sentence case. Capitalize the first word or use a Conventional `type: subject` prefix.".to_owned()
+            }
+            Self::BareCodeToken { token } => format!(
+                "bare code token `{token}` outside backticks; unquoted paths, flags, and identifiers blur into prose and miss code-reference linkification. Wrap `{token}` in backticks."
+            ),
+            Self::NarrationFiller { phrase } => format!(
+                "narration filler \"{phrase}\" in commit body; commit messages should state the delta and why directly rather than narrating authorship. Rewrite in direct present-tense delta framing."
+            ),
+            Self::DisallowedMultiCommitReason { reason } => format!(
+                "disallowed `Multi-commit: {reason}` trailer; only configured multi-commit exceptions are permitted. Use an allowed reason or squash the branch into one commit."
+            ),
+            Self::DuplicateMultiCommitTrailer => {
+                "duplicate `Multi-commit:` trailer; a commit may declare at most one multi-commit reason. Keep a single `Multi-commit:` trailer.".to_owned()
+            }
+        }
+    }
+}
+
+/// Returns `true` when `subject` matches the Conventional Commits format
+/// `type(scope)!: description` (with optional `(scope)` and optional `!`).
+#[must_use]
+pub fn is_conventional_subject(subject: &str) -> bool {
+    let Some((header, description)) = subject.split_once(": ") else {
+        return false;
+    };
+    if description.trim().is_empty() {
+        return false;
+    }
+    let header_no_bang = header.strip_suffix('!').unwrap_or(header);
+    let commit_type = match header_no_bang.split_once('(') {
+        Some((kind, rest)) => {
+            let Some(scope) = rest.strip_suffix(')') else {
+                return false;
+            };
+            if scope.is_empty()
+                || !scope
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '/' | '.'))
+            {
+                return false;
+            }
+            kind
+        }
+        None => header_no_bang,
+    };
+    CONVENTIONAL_TYPES.contains(&commit_type)
+}
+
+/// Strips git's scissors section (`# --- >8 ---`) and trailing single-`#`
+/// status comment lines from a commit message file while preserving Markdown
+/// `##` headings in the commit body.
+#[must_use]
+pub fn strip_git_commit_comments(raw: &str) -> String {
+    let normalized = raw.replace("\r\n", "\n");
+    let lines: Vec<&str> = normalized
+        .lines()
+        .take_while(|line| {
+            let trimmed = line.trim();
+            !(trimmed.starts_with('#') && trimmed.contains(" >8 "))
+        })
+        .collect();
+
+    let end = lines
+        .iter()
+        .rposition(|line| {
+            let trimmed = line.trim();
+            !trimmed.is_empty() && !is_git_comment_line(trimmed)
+        })
+        .map_or(0, |idx| idx + 1);
+
+    lines[..end].join("\n")
+}
+
+fn is_git_comment_line(trimmed: &str) -> bool {
+    trimmed == "#" || (trimmed.starts_with('#') && !trimmed.starts_with("##"))
 }
 
 /// Parses a raw commit message into its subject, body (excluding the trailing
@@ -126,13 +385,36 @@ pub fn lint_commit_message(raw: &str, policy: &CommitLintPolicy) -> Vec<CommitVi
     let subject_violations = lint_subject(&parsed.subject, policy);
     let separator_violation =
         (!parsed.has_blank_separator).then_some(CommitViolation::MissingBlankSeparator);
-    let body_violations = lint_body_lines(raw, policy);
+    let body_line_violations = lint_body_lines(raw, policy);
+    let hard_wrap_violations = if policy.check_hard_wrap {
+        parsed
+            .body
+            .as_deref()
+            .map(detect_hard_wrapped_lines)
+            .unwrap_or_default()
+            .into_iter()
+            .map(CommitViolation::HardWrappedBody)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let reminder_violations = if policy.check_reminders {
+        parsed
+            .body
+            .as_deref()
+            .map(lint_body_reminders)
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let trailer_violations = lint_trailers(&parsed.trailers, policy);
 
     subject_violations
         .into_iter()
         .chain(separator_violation)
-        .chain(body_violations)
+        .chain(body_line_violations)
+        .chain(hard_wrap_violations)
+        .chain(reminder_violations)
         .chain(trailer_violations)
         .collect()
 }
@@ -160,11 +442,154 @@ fn lint_subject(subject: &str, policy: &CommitLintPolicy) -> Vec<CommitViolation
             prefix: prefix.to_owned(),
         });
 
+    let is_fixup = fixup_violation.is_some();
+    let is_conventional = is_conventional_subject(subject);
+
+    let conventional_violation = (policy.conventional_commits && !is_fixup && !is_conventional)
+        .then_some(CommitViolation::InvalidConventionalSubject);
+
+    let lowercase_violation = (policy.check_reminders
+        && !is_fixup
+        && !is_conventional
+        && subject.chars().next().is_some_and(char::is_lowercase))
+    .then_some(CommitViolation::LowercaseSubject);
+
     length_violation
         .into_iter()
         .chain(period_violation)
         .chain(fixup_violation)
+        .chain(conventional_violation)
+        .chain(lowercase_violation)
         .collect()
+}
+
+fn lint_body_reminders(body: &str) -> Vec<CommitViolation> {
+    let segments = gfm::extract_prose_text_segments(body);
+    let mut seen_tokens = BTreeSet::new();
+    let mut seen_phrases = BTreeSet::new();
+    let mut bare_tokens = Vec::new();
+    let mut fillers = Vec::new();
+
+    for segment in &segments {
+        for raw_word in segment.split_whitespace() {
+            let token = trim_token_punctuation(raw_word);
+            if looks_like_bare_code_token(token) && seen_tokens.insert(token.to_owned()) {
+                bare_tokens.push(CommitViolation::BareCodeToken {
+                    token: token.to_owned(),
+                });
+            }
+        }
+
+        let lower = segment.to_ascii_lowercase();
+        for &phrase in NARRATION_FILLER_PHRASES {
+            if contains_phrase_boundary(&lower, phrase) && seen_phrases.insert(phrase) {
+                fillers.push(CommitViolation::NarrationFiller {
+                    phrase: phrase.to_owned(),
+                });
+            }
+        }
+    }
+
+    bare_tokens.into_iter().chain(fillers).collect()
+}
+
+fn trim_token_punctuation(word: &str) -> &str {
+    word.trim_matches(|ch: char| {
+        matches!(
+            ch,
+            ',' | ';' | ':' | '!' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '"' | '\'' | '.'
+        )
+    })
+}
+
+fn looks_like_bare_code_token(token: &str) -> bool {
+    if token.len() < 3 {
+        return false;
+    }
+
+    // CLI long flags like `--range` or `--no-verify`.
+    if let Some(rest) = token.strip_prefix("--")
+        && rest
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_ascii_alphabetic())
+        && rest
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
+    {
+        return true;
+    }
+
+    // Paths with directory separators (e.g. `crates/foo/src/lib.rs`, `./script.sh`, `src/commit.rs`).
+    if token.contains('/') && !token.contains("://") {
+        let segments: Vec<&str> = token.split('/').collect();
+        let all_valid = segments.iter().all(|seg| {
+            !seg.is_empty()
+                && seg
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_'))
+        });
+        if all_valid {
+            let has_code_ext = segments
+                .last()
+                .is_some_and(|last| has_known_code_extension(last));
+            let starts_relative =
+                token.starts_with("./") || token.starts_with("../") || token.starts_with("~/");
+            if segments.len() >= 3 || has_code_ext || starts_relative {
+                return true;
+            }
+        }
+    }
+
+    // Standalone filenames with known code/config extensions (e.g. `Cargo.toml`, `flake.nix`).
+    if !token.contains('/') && has_known_code_extension(token) {
+        return true;
+    }
+
+    // `snake_case` identifiers (e.g. `detect_hard_wrapped_lines`, `max_body_line_chars`).
+    if token.contains('_')
+        && !token.starts_with('_')
+        && !token.ends_with('_')
+        && token.chars().any(|ch| ch.is_ascii_alphabetic())
+        && token
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+    {
+        return true;
+    }
+
+    // `camelCase` identifiers (lowercase start + internal uppercase letter, ASCII alphanumeric).
+    let mut chars = token.chars();
+    if chars.next().is_some_and(|ch| ch.is_ascii_lowercase())
+        && chars.clone().any(|ch| ch.is_ascii_uppercase())
+        && chars.all(|ch| ch.is_ascii_alphanumeric())
+    {
+        return true;
+    }
+
+    false
+}
+
+fn has_known_code_extension(name: &str) -> bool {
+    let Some((stem, ext)) = name.rsplit_once('.') else {
+        return false;
+    };
+    stem.len() >= 2
+        && stem
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
+        && KNOWN_CODE_EXTENSIONS.contains(&ext)
+}
+
+fn contains_phrase_boundary(haystack_lower: &str, phrase: &str) -> bool {
+    let bytes = haystack_lower.as_bytes();
+    let phrase_len = phrase.len();
+    haystack_lower.match_indices(phrase).any(|(start, _)| {
+        let before_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+        let end = start + phrase_len;
+        let after_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        before_ok && after_ok
+    })
 }
 
 fn lint_body_lines(raw: &str, policy: &CommitLintPolicy) -> Vec<CommitViolation> {
@@ -334,6 +759,8 @@ pub fn detect_hard_wrapped_lines(body: &str) -> Vec<HardWrapViolation> {
     let raw_lines: Vec<&str> = normalized.lines().collect();
     let trimmed_lines = trim_trailing_blank_lines(&raw_lines);
     let (content_lines, _) = split_trailing_trailers(trimmed_lines);
+    let content_text = content_lines.join("\n");
+    let non_prose_lines = gfm::non_prose_line_numbers(&content_text);
 
     let final_state =
         content_lines
@@ -359,6 +786,12 @@ pub fn detect_hard_wrapped_lines(body: &str) -> Vec<HardWrapViolation> {
                 }
 
                 if trimmed.is_empty() {
+                    state.in_list = false;
+                    state.prev_prose = None;
+                    return state;
+                }
+
+                if non_prose_lines.contains(&line_no) {
                     state.in_list = false;
                     state.prev_prose = None;
                     return state;

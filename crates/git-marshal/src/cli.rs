@@ -6,6 +6,9 @@ use std::path::{Path, PathBuf};
 
 use clap::builder::{OsStringValueParser, TypedValueParser as _};
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use git_marshal_core::commit::{
+    CommitLintPolicy, ViolationSeverity, lint_commit_message, strip_git_commit_comments,
+};
 use git_marshal_core::forge::auth::{
     AuthRequest, AuthRuntime, CommandSpec, EnvDelta, ProcessEffects, Reason, SHIPPED_DEFAULTS_YAML,
     Scope, collect_auth_env, command_from_spec, load_config_xdg,
@@ -44,7 +47,9 @@ use crate::stack::publish::{
     CliStackPublishEdge, StackPublishError, StackPublishRequest, publish_stack,
 };
 use crate::status::{StatusFormat, render_status};
-use crate::sync::policy::{TrailerPolicy, single_commit_policy_from_preferences};
+use crate::sync::policy::{
+    TrailerPolicy, preference_choice, single_commit_policy_from_preferences,
+};
 use crate::sync::{
     AttributionPolicy, CheckOutcome, CheckRequest, RenderOptions, SyncOutcome, SyncRequest,
     check_pull_request, render_commits, sync_pull_request,
@@ -357,6 +362,39 @@ enum Command {
 
         /// Optional commit SHA passed by git when amending or using `-c`/`-C`.
         sha: Option<String>,
+    },
+
+    /// Lint a commit message file against the unified skill commit-message policy (git `commit-msg` hook).
+    CommitMsg {
+        /// Path to the commit message file to validate.
+        msg_file: PathBuf,
+
+        /// Require Conventional Commits (`type(scope)!: description`), overriding preferences.
+        #[arg(long)]
+        conventional: bool,
+
+        /// Treat style reminders as blocking failures (exit non-zero).
+        #[arg(long)]
+        strict: bool,
+    },
+
+    /// Lint every commit in a revision range against the unified skill commit-message policy.
+    CheckCommits {
+        /// Commit range `<a>..<b>` (defaults to `<default-branch>..HEAD`).
+        #[arg(long)]
+        range: Option<String>,
+
+        /// Require Conventional Commits (`type(scope)!: description`), overriding preferences.
+        #[arg(long)]
+        conventional: bool,
+
+        /// Treat style reminders as blocking failures (exit non-zero).
+        #[arg(long)]
+        strict: bool,
+
+        /// Downgrade `fixup!`/`squash!`/`amend!` commits from blocking to reminders.
+        #[arg(long)]
+        allow_fixup: bool,
     },
 }
 
@@ -813,6 +851,17 @@ pub fn run() -> i32 {
             source,
             sha: _,
         } => run_prepare_commit_msg(&msg_file, source.as_deref()),
+        Command::CommitMsg {
+            msg_file,
+            conventional,
+            strict,
+        } => run_commit_msg(&msg_file, conventional, strict),
+        Command::CheckCommits {
+            range,
+            conventional,
+            strict,
+            allow_fixup,
+        } => run_check_commits(range.as_deref(), conventional, strict, allow_fixup),
     }
 }
 
@@ -1883,6 +1932,142 @@ fn run_prepare_commit_msg(msg_file: &Path, source: Option<&str>) -> i32 {
     }
 }
 
+fn conventional_commits_from_preferences(texts: &[String]) -> bool {
+    matches!(
+        preference_choice(
+            texts,
+            "conventional commits",
+            &["on", "off", "true", "false", "yes", "no"],
+            "off",
+        ),
+        "on" | "true" | "yes"
+    )
+}
+
+fn resolve_conventional_commits(override_flag: bool, project_dir: &Path) -> bool {
+    if override_flag {
+        return true;
+    }
+    let texts = read_preference_files("git-hygiene-and-workflows", project_dir);
+    conventional_commits_from_preferences(&texts)
+}
+
+fn run_commit_msg(msg_file: &Path, conventional_override: bool, strict: bool) -> i32 {
+    let raw = match std::fs::read_to_string(msg_file) {
+        Ok(content) => content,
+        Err(err) => {
+            eprintln!("failed to read {}: {err}", msg_file.display());
+            return 2;
+        }
+    };
+
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let project_dir = LocalRepo::discover(&cwd)
+        .ok()
+        .and_then(|local| local.workdir().map(Path::to_path_buf))
+        .unwrap_or(cwd);
+
+    let conventional = resolve_conventional_commits(conventional_override, &project_dir);
+    let policy = CommitLintPolicy::skill()
+        .with_conventional_commits(conventional)
+        .with_reminders(true)
+        .with_fixup_severity(ViolationSeverity::Remind);
+
+    let cleaned = strip_git_commit_comments(&raw);
+    let violations = lint_commit_message(&cleaned, &policy);
+
+    let mut blocked = false;
+    for violation in &violations {
+        eprintln!("{}", violation.format_skill_message());
+        if strict || violation.severity(&policy) == ViolationSeverity::Block {
+            blocked = true;
+        }
+    }
+
+    if blocked { 1 } else { 0 }
+}
+
+fn run_check_commits(
+    range_arg: Option<&str>,
+    conventional_override: bool,
+    strict: bool,
+    allow_fixup: bool,
+) -> i32 {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let local = match LocalRepo::discover(&cwd) {
+        Ok(repo) => repo,
+        Err(err) => {
+            eprintln!("{err}");
+            return 2;
+        }
+    };
+
+    let project_dir = local
+        .workdir()
+        .map_or_else(|| cwd.clone(), Path::to_path_buf);
+
+    let (base_rev, head_rev) = match range_arg {
+        Some(raw) => match raw.split_once("..") {
+            Some((a, b)) if !a.is_empty() && !b.is_empty() => (a.to_owned(), b.to_owned()),
+            _ => {
+                eprintln!("--range takes <a>..<b>, not {raw}");
+                return 2;
+            }
+        },
+        None => {
+            let base = match local.default_branch() {
+                Ok(b) => b,
+                Err(err) => {
+                    eprintln!("{err}");
+                    return 2;
+                }
+            };
+            let head = local.current_branch().unwrap_or_else(|_| "HEAD".to_owned());
+            let resolved_base = match local.resolve_default_range_base(&base, &head) {
+                Ok(r) => r,
+                Err(err) => {
+                    eprintln!("{err}");
+                    return 2;
+                }
+            };
+            (resolved_base, head)
+        }
+    };
+
+    let commits = match local.read_raw_commit_range(&base_rev, &head_rev) {
+        Ok(list) => list,
+        Err(err) => {
+            eprintln!("{err}");
+            return 2;
+        }
+    };
+
+    let conventional = resolve_conventional_commits(conventional_override, &project_dir);
+    let fixup_severity = if allow_fixup {
+        ViolationSeverity::Remind
+    } else {
+        ViolationSeverity::Block
+    };
+    let policy = CommitLintPolicy::skill()
+        .with_conventional_commits(conventional)
+        .with_reminders(true)
+        .with_fixup_severity(fixup_severity);
+
+    let mut blocked = false;
+    for (sha, raw_message) in &commits {
+        let short_sha = sha.get(..7).unwrap_or(sha);
+        let violations = lint_commit_message(raw_message, &policy);
+        for violation in &violations {
+            eprintln!("{}", violation.format_skill_message_for_commit(short_sha));
+            if strict || violation.severity(&policy) == ViolationSeverity::Block {
+                blocked = true;
+            }
+        }
+    }
+
+    if blocked { 1 } else { 0 }
+}
+
 struct GitContext {
     cwd: PathBuf,
     repo: RepoId,
@@ -2656,6 +2841,51 @@ mod tests {
                 }
             })
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn commit_msg_and_check_commits_cli_parse() -> Result<(), clap::Error> {
+        let commit_msg = Cli::try_parse_from([
+            "git-marshal",
+            "commit-msg",
+            ".git/COMMIT_EDITMSG",
+            "--conventional",
+            "--strict",
+        ])?;
+        assert!(matches!(
+            commit_msg.command,
+            Some(Command::CommitMsg {
+                ref msg_file,
+                conventional: true,
+                strict: true,
+            }) if msg_file == Path::new(".git/COMMIT_EDITMSG")
+        ));
+
+        let check_commits = Cli::try_parse_from([
+            "git-marshal",
+            "check-commits",
+            "--range",
+            "origin/master..HEAD",
+            "--allow-fixup",
+        ])?;
+        assert!(matches!(
+            check_commits.command,
+            Some(Command::CheckCommits {
+                range: Some(ref range),
+                conventional: false,
+                strict: false,
+                allow_fixup: true,
+            }) if range == "origin/master..HEAD"
+        ));
+
+        assert!(conventional_commits_from_preferences(&[
+            "- Conventional commits: on\n".to_owned()
+        ]));
+        assert!(!conventional_commits_from_preferences(&[
+            "- Conventional commits: off\n".to_owned()
+        ]));
+        assert!(!conventional_commits_from_preferences(&[]));
         Ok(())
     }
 }
