@@ -743,6 +743,8 @@ pub fn summarize_error_single_line(raw: &str) -> String {
         let lower = trimmed.to_ascii_lowercase();
         if lower.starts_with("backtrace:")
             || lower.starts_with("stack backtrace:")
+            || lower == "found at"
+            || lower.starts_with("found at ")
             || is_backtrace_frame(trimmed)
         {
             break;
@@ -771,7 +773,10 @@ fn is_backtrace_frame(trimmed: &str) -> bool {
 
 fn strip_inline_backtrace(trimmed: &str) -> Option<&str> {
     let lower = trimmed.to_ascii_lowercase();
-    let idx = lower.find(" backtrace:")?;
+    let idx = [" backtrace:", " found at "]
+        .into_iter()
+        .filter_map(|marker| lower.find(marker))
+        .min()?;
     Some(trimmed[..idx].trim_end())
 }
 
@@ -1902,6 +1907,45 @@ mod tests {
         assert_eq!(verbose_warnings.len(), 1);
         assert!(verbose_warnings[0].contains("Backtrace:"));
         assert!(verbose_warnings[0].contains("HttpSnafu::build"));
+        Ok(())
+    }
+
+    #[test]
+    fn transient_poll_warning_strips_octocrab_snafu_found_at_backtrace() -> TestResult {
+        let target = parse_watch_target("octocat/alpha#42", None)?;
+        let snafu_send_request = concat!(
+            "Service Error: client error (SendRequest)\n",
+            "\n",
+            "Found at    0: <std::backtrace::Backtrace>::create\n",
+            "             at /rustc/abc/library/std/src/backtrace.rs:331\n",
+            "   1: <octocrab::error::ServiceSnafu as snafu::IntoError<octocrab::error::Error>>::into_error\n",
+            "             at /nix/store/src/octocrab/src/error.rs:62\n",
+        );
+
+        let err = ForgeError::Api(snafu_send_request.to_owned());
+        let warning =
+            format_transient_error_warning(&target, 1, 5, Duration::from_secs(1), &err, false);
+        assert!(
+            !warning.contains('\n'),
+            "warning must be a single line, got: {warning:?}"
+        );
+        assert!(warning.contains("GitHub API error: Service Error: client error (SendRequest)"));
+        assert!(!warning.contains("Found at"));
+        assert!(!warning.contains("Backtrace"));
+        assert!(!warning.contains("ServiceSnafu"));
+
+        assert_eq!(
+            summarize_error_single_line(
+                "Service Error: client error (SendRequest) Found at 0: <std::backtrace::Backtrace>"
+            ),
+            "Service Error: client error (SendRequest)"
+        );
+        assert_eq!(
+            summarize_error_single_line(
+                "Service Error: client error (SendRequest)\nFound at disabled backtrace"
+            ),
+            "Service Error: client error (SendRequest)"
+        );
         Ok(())
     }
 
