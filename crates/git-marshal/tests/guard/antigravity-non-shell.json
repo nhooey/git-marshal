@@ -1,0 +1,6 @@
+{
+  "tool_name": "read_file",
+  "tool_input": {
+    "Path": "README.md"
+  }
+}
