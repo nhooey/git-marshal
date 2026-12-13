@@ -1,0 +1,14 @@
+family: applications
+extra:
+  - rust-async-internals
+  - rust-async-review
+  - rust-build-times
+  - rust-debugging
+  - rust-error-handling
+  - rust-hygiene-functional-style
+  - rust-profiling
+  - rust-sanitizers-miri
+  - rust-skills
+  - rust-testing-benches
+  - rust-unsafe
+  - rust-workspace-setup

@@ -24,7 +24,7 @@
       systems = import systems;
 
       # Partition development-only outputs (`checks`, `devShells`, `formatter`)
-      # into `./dev`, keeping `agent-skills-nix`, `declarative-plans`,
+      # into `./dev`, keeping `declarative-plans`, `devshell`,
       # `document-skills`, and `treefmt-nix` out of the root `flake.lock` for
       # downstream consumers.
       imports = [

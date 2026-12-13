@@ -5,15 +5,9 @@
 }:
 {
   imports = [
-    inputs.agent-skills-nix.flakeModules.devshellSkills
+    inputs.devshell.flakeModule
     inputs.treefmt-nix.flakeModule
   ];
-
-  # numtide/devshell installs its launcher as $DEVSHELL_DIR/bin/<name>,
-  # so the name must not shadow `git-marshal`.
-  agent-skills-nix.devshellSkills = {
-    name = "git-marshal-dev";
-  };
 
   perSystem =
     {
@@ -81,7 +75,10 @@
         };
       };
 
+      # numtide/devshell installs its launcher as $DEVSHELL_DIR/bin/<name>,
+      # so the name must not shadow `git-marshal`.
       devshells.default = {
+        name = "git-marshal-dev";
         packages = [
           markdownSentencePerLinePkg
           plansPkg
