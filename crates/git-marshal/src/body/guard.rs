@@ -1,6 +1,7 @@
 //! Pure PreToolUse write guard that blocks hand-written pull request titles,
 //! bodies, `--fill`, and non-default base retargeting via `gh`.
 
+use git_marshal_core::shell_words::parse_shell_commands;
 use serde::Serialize;
 
 use crate::sync::policy::preference_choice;
@@ -480,159 +481,16 @@ fn is_default_branch(branch: &str, default_branch: Option<&str>) -> bool {
     }
 }
 
-/// Pure shell command splitter that extracts simple command word vectors while
-/// respecting single quotes, double quotes, backslash escapes, `#` comments,
-/// heredocs, and command separators (`;`, `&&`, `||`, `|`, `&`, newlines, `(`, `)`).
+/// Pure shell command splitter delegating to
+/// [`git_marshal_core::shell_words::parse_shell_commands`], respecting quoting,
+/// backslash escapes, line continuations, `#` comments, heredocs, wrappers,
+/// subshells, command substitutions, and bounded recursion.
 pub(crate) fn extract_simple_commands(input: &str) -> Vec<Vec<String>> {
-    let mut commands: Vec<Vec<String>> = Vec::new();
-    let mut current_cmd: Vec<String> = Vec::new();
-    let mut current_word = String::new();
-    let mut in_word = false;
-
-    let chars: Vec<char> = input.chars().collect();
-    let mut idx = 0usize;
-    let mut pending_heredoc: Option<String> = None;
-
-    while idx < chars.len() {
-        let ch = chars[idx];
-
-        // If we are at a newline and a heredoc delimiter was queued, skip lines
-        // until the matching delimiter line.
-        if ch == '\n' {
-            flush_word(&mut current_cmd, &mut current_word, &mut in_word);
-            flush_command(&mut commands, &mut current_cmd);
-            idx += 1;
-            if let Some(delim) = pending_heredoc.take() {
-                while idx < chars.len() {
-                    let line_start = idx;
-                    while idx < chars.len() && chars[idx] != '\n' {
-                        idx += 1;
-                    }
-                    let line: String = chars[line_start..idx].iter().collect();
-                    if idx < chars.len() && chars[idx] == '\n' {
-                        idx += 1;
-                    }
-                    if line.trim() == delim {
-                        break;
-                    }
-                }
-            }
-            continue;
-        }
-
-        // Comment starts only at word boundary.
-        if ch == '#' && !in_word {
-            while idx < chars.len() && chars[idx] != '\n' {
-                idx += 1;
-            }
-            continue;
-        }
-
-        // Heredoc operator `<<` or `<<-`.
-        if ch == '<' && chars.get(idx + 1) == Some(&'<') {
-            flush_word(&mut current_cmd, &mut current_word, &mut in_word);
-            idx += 2;
-            if chars.get(idx) == Some(&'-') {
-                idx += 1;
-            }
-            while idx < chars.len() && (chars[idx] == ' ' || chars[idx] == '\t') {
-                idx += 1;
-            }
-            let mut delim = String::new();
-            while idx < chars.len()
-                && !chars[idx].is_whitespace()
-                && !matches!(chars[idx], ';' | '|' | '&' | '(' | ')')
-            {
-                let dch = chars[idx];
-                if dch != '\'' && dch != '"' && dch != '\\' {
-                    delim.push(dch);
-                }
-                idx += 1;
-            }
-            if !delim.is_empty() {
-                pending_heredoc = Some(delim);
-            }
-            continue;
-        }
-
-        // Command separators.
-        if matches!(ch, ';' | '|' | '&' | '(' | ')') {
-            flush_word(&mut current_cmd, &mut current_word, &mut in_word);
-            flush_command(&mut commands, &mut current_cmd);
-            if (ch == '|' && chars.get(idx + 1) == Some(&'|'))
-                || (ch == '&' && chars.get(idx + 1) == Some(&'&'))
-            {
-                idx += 2;
-            } else {
-                idx += 1;
-            }
-            continue;
-        }
-
-        if ch.is_whitespace() {
-            flush_word(&mut current_cmd, &mut current_word, &mut in_word);
-            idx += 1;
-            continue;
-        }
-
-        in_word = true;
-        match ch {
-            '\'' => {
-                idx += 1;
-                while idx < chars.len() && chars[idx] != '\'' {
-                    current_word.push(chars[idx]);
-                    idx += 1;
-                }
-                if idx < chars.len() {
-                    idx += 1;
-                }
-            }
-            '"' => {
-                idx += 1;
-                while idx < chars.len() && chars[idx] != '"' {
-                    if chars[idx] == '\\' && idx + 1 < chars.len() {
-                        current_word.push(chars[idx + 1]);
-                        idx += 2;
-                    } else {
-                        current_word.push(chars[idx]);
-                        idx += 1;
-                    }
-                }
-                if idx < chars.len() {
-                    idx += 1;
-                }
-            }
-            '\\' => {
-                if idx + 1 < chars.len() {
-                    current_word.push(chars[idx + 1]);
-                    idx += 2;
-                } else {
-                    idx += 1;
-                }
-            }
-            other => {
-                current_word.push(other);
-                idx += 1;
-            }
-        }
-    }
-
-    flush_word(&mut current_cmd, &mut current_word, &mut in_word);
-    flush_command(&mut commands, &mut current_cmd);
-    commands
-}
-
-fn flush_word(cmd: &mut Vec<String>, word: &mut String, in_word: &mut bool) {
-    if *in_word {
-        cmd.push(std::mem::take(word));
-        *in_word = false;
-    }
-}
-
-fn flush_command(commands: &mut Vec<Vec<String>>, cmd: &mut Vec<String>) {
-    if !cmd.is_empty() {
-        commands.push(std::mem::take(cmd));
-    }
+    parse_shell_commands(input, ".", None)
+        .commands
+        .into_iter()
+        .map(|cmd| cmd.words)
+        .collect()
 }
 
 #[derive(Debug, Serialize)]
