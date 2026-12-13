@@ -11,6 +11,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+brush-parser.workspace = true
 cli-auth-octocrab.workspace = true
 cli-auth-traits.workspace = true
 cli-plugin-config.workspace = true

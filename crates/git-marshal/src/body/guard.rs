@@ -1,7 +1,7 @@
 //! Pure PreToolUse write guard that blocks hand-written pull request titles,
 //! bodies, `--fill`, and non-default base retargeting via `gh`.
 
-use git_marshal_core::shell_words::parse_shell_commands;
+use git_marshal_core::shell_words::{DEFAULT_MAX_DEPTH, parse_commands};
 use serde::Serialize;
 
 use crate::sync::policy::preference_choice;
@@ -482,11 +482,11 @@ fn is_default_branch(branch: &str, default_branch: Option<&str>) -> bool {
 }
 
 /// Pure shell command splitter delegating to
-/// [`git_marshal_core::shell_words::parse_shell_commands`], respecting quoting,
-/// backslash escapes, line continuations, `#` comments, heredocs, wrappers,
-/// subshells, command substitutions, and bounded recursion.
+/// [`git_marshal_core::shell_words::parse_commands`] (`brush-parser`),
+/// respecting quoting, backslash escapes, line continuations, `#` comments,
+/// heredocs, wrappers, subshells, command substitutions, and bounded recursion.
 pub(crate) fn extract_simple_commands(input: &str) -> Vec<Vec<String>> {
-    parse_shell_commands(input, ".", None)
+    parse_commands(input, ".", "", DEFAULT_MAX_DEPTH)
         .commands
         .into_iter()
         .map(|cmd| cmd.words)

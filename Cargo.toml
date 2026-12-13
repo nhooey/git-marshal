@@ -22,6 +22,7 @@ panic = "deny"
 wildcard_enum_match_arm = "deny"
 
 [workspace.dependencies]
+brush-parser = "0.5"
 clap = { version = "4", default-features = false, features = [
   "std",
   "derive",
