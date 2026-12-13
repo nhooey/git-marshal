@@ -26,9 +26,13 @@ use crate::body::edit::{EditBodyOutcome, edit_body_optimistic};
 use crate::body::guard::{GuardMode, mode_from_preferences};
 use crate::close::{CliCloseArchiveEdge, CloseOutcome, CloseRequest, execute_close};
 use crate::git::LocalRepo;
-use crate::guard::evaluate_guard_payload;
+use crate::guard::branch_name::GitBranchListReader;
+use crate::guard::evaluate_guard_payload_full;
 use crate::guard::pre_push::{
     LocalNoiseCommitReader, PrePushRefUpdate, evaluate_pre_push, parse_pre_push_stdin,
+};
+use crate::guard::push_mode::{
+    GitPushModeEdge, PrePushModeDecision, PushModeEdge as _, evaluate_pre_push_mode,
 };
 use crate::guard::restore::GitStatusChecker;
 use crate::merge::executor::{check_merge_auth_preflight, post_merge_sync_checkout};
@@ -890,12 +894,17 @@ pub fn run() -> i32 {
             allow_fixup,
         } => run_check_commits(range.as_deref(), conventional, strict, allow_fixup),
         Command::PrePush {
-            remote: _,
+            remote,
             url: _,
             has_open_pr,
             range,
             branch,
-        } => run_pre_push(has_open_pr, range.as_deref(), branch.as_deref()),
+        } => run_pre_push(
+            remote.as_deref(),
+            has_open_pr,
+            range.as_deref(),
+            branch.as_deref(),
+        ),
     }
 }
 
@@ -1783,20 +1792,27 @@ fn run_guard(explicit_mode: Option<GuardModeArg>) -> i32 {
         .ok()
         .and_then(|repo| repo.default_branch().ok());
 
-    if let Some(output) = evaluate_guard_payload(
+    if let Some(output) = evaluate_guard_payload_full(
         &payload,
         mode,
         &cwd_from_payload,
         default_branch.as_deref(),
         &GitStatusChecker,
         &LocalNoiseCommitReader,
+        &GitPushModeEdge,
+        &GitBranchListReader,
     ) {
         println!("{output}");
     }
     0
 }
 
-fn run_pre_push(has_open_pr_flag: bool, range_arg: Option<&str>, branch_arg: Option<&str>) -> i32 {
+fn run_pre_push(
+    remote: Option<&str>,
+    has_open_pr_flag: bool,
+    range_arg: Option<&str>,
+    branch_arg: Option<&str>,
+) -> i32 {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let local = match LocalRepo::discover(&cwd) {
         Ok(repo) => repo,
@@ -1845,6 +1861,19 @@ fn run_pre_push(has_open_pr_flag: bool, range_arg: Option<&str>, branch_arg: Opt
         parse_pre_push_stdin(&stdin_text)
     };
 
+    let push_ctx = GitPushModeEdge.inspect_local_context(&repo_dir, remote);
+    let mode_blocked = match evaluate_pre_push_mode(&updates, &push_ctx) {
+        PrePushModeDecision::Block(msg) => {
+            eprintln!("{msg}");
+            true
+        }
+        PrePushModeDecision::Notice(msg) => {
+            eprintln!("{msg}");
+            false
+        }
+        PrePushModeDecision::Allow => false,
+    };
+
     let outcome = evaluate_pre_push(
         &repo_dir,
         &updates,
@@ -1858,7 +1887,11 @@ fn run_pre_push(has_open_pr_flag: bool, range_arg: Option<&str>, branch_arg: Opt
         eprintln!("{message}");
     }
 
-    if outcome.should_block { 1 } else { 0 }
+    if mode_blocked || outcome.should_block {
+        1
+    } else {
+        0
+    }
 }
 
 fn run_auth_exec(
