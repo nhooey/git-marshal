@@ -9,4 +9,5 @@ pub mod forge;
 pub mod gfm;
 pub mod journal;
 pub mod push;
+pub mod shell_words;
 pub mod stack;
