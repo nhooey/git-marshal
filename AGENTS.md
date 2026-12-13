@@ -20,7 +20,7 @@ This repository is a Cargo workspace with two crates: `git-marshal-core` (librar
   - `src/git.rs`: read-only `gix` repository discovery and commit-range reader.
   - `src/prepare_commit_msg.rs`: thin env/transcript edge for `git-marshal prepare-commit-msg`.
   - `src/cli.rs`: `clap` subcommands (`render`, `sync`, `check`, `edit-body`, `rewrite`, `close`, `status`, `watch`, `activity`, `stack`, `merge`, `guard`, `auth`, `config`, `prepare-commit-msg`).
-- **`skills-devshell/`:** isolated sub-flake invoked at runtime by the root dev shell to reconcile `.agents/skills/` without adding skill source inputs to the root `flake.lock`.
+- **`.agents/skills.yaml`:** declares the repository's skill family and extra skills reconciled into `.agents/skills/` by `direnv`.
 
 ## Style
 
@@ -42,4 +42,4 @@ Stage new files before running Nix checks, because Nix evaluates only tracked fi
 ## Dev shell
 
 Enter it with `nix develop` (or `direnv`).
-It provides `cargo`, `rustc`, `clippy`, `rustfmt`, and `git`, and reconciles the repository's skills into `.agents/skills/` from `skills-devshell/`.
+It provides `cargo`, `rustc`, `clippy`, `rustfmt`, and `git`, while `direnv` reconciles the repository's skills into `.agents/skills/` from `.agents/skills.yaml`.

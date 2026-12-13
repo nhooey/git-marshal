@@ -15,19 +15,6 @@
 
     dev-systems.url = "github:nix-systems/default";
 
-    # `agent-skills-nix` is the builder library, not a skill — it provides the
-    # `flakeModules.devshellSkills` flake-parts module that wires the dev-shell
-    # skill set in. The skill sources live only in `skills-devshell/`'s lock,
-    # invoked at runtime by the dev shell.
-    agent-skills-nix = {
-      url = "github:nhooey/agent-skills-nix";
-      inputs = {
-        nixpkgs.follows = "dev-nixpkgs";
-        flake-parts.follows = "dev-flake-parts";
-        systems.follows = "dev-systems";
-      };
-    };
-
     declarative-plans = {
       url = "github:nhooey/declarative-plans";
       inputs = {
@@ -37,10 +24,14 @@
       };
     };
 
+    devshell = {
+      url = "github:numtide/devshell";
+      inputs.nixpkgs.follows = "dev-nixpkgs";
+    };
+
     document-skills = {
       url = "github:nhooey/document-skills";
       inputs = {
-        agent-skills-nix.follows = "agent-skills-nix";
         flake-parts.follows = "dev-flake-parts";
         nixpkgs.follows = "dev-nixpkgs";
         systems.follows = "dev-systems";
