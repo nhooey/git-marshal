@@ -30,20 +30,9 @@
           version = cargoWorkspace.workspaceVersion;
         };
 
-        crate-tests = cargoWorkspace.craneLib.cargoNextest (
-          cargoWorkspace.withArtifacts
-          // {
-            cargoNextestExtraArgs = "--no-fail-fast";
-            nativeCheckInputs = [ pkgs.git ];
-          }
-        );
+        crate-tests = cargoWorkspace.craneChecks.nextest;
 
-        crate-clippy = cargoWorkspace.craneLib.cargoClippy (
-          cargoWorkspace.withArtifacts
-          // {
-            cargoClippyExtraArgs = "--all-targets -- --deny warnings";
-          }
-        );
+        crate-clippy = cargoWorkspace.craneChecks.clippy;
 
         plans =
           pkgs.runCommand "plans-check"

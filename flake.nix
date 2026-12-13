@@ -11,6 +11,15 @@
 
     systems.url = "github:nix-systems/default";
 
+    cli-plugins = {
+      url = "github:nhooey/cli-plugins";
+      inputs = {
+        flake-parts.follows = "flake-parts";
+        nixpkgs.follows = "nixpkgs";
+        systems.follows = "systems";
+      };
+    };
+
     crane.url = "github:ipetkov/crane";
   };
 
@@ -57,53 +66,40 @@
           craneLib = inputs.crane.mkLib pkgs;
           workspaceVersion = (lib.importTOML ./Cargo.toml).workspace.package.version;
 
-          src = lib.fileset.toSource {
+          craneChecks = inputs.cli-plugins.lib.mkCraneChecks {
+            inherit pkgs lib craneLib;
             root = ./.;
-            fileset = lib.fileset.unions [
-              (craneLib.fileset.commonCargoSources ./.)
-              (lib.fileset.fileFilter (file: file.hasExt "yaml") ./crates)
-              ./crates/git-marshal/tests/fixtures
-            ];
-          };
-
-          commonArgs = {
-            inherit src;
             pname = "git-marshal-workspace";
             version = workspaceVersion;
-            strictDeps = true;
-          };
-
-          cargoArtifacts = craneLib.buildDepsOnly commonArgs;
-          withArtifacts = commonArgs // {
-            inherit cargoArtifacts;
-          };
-
-          gitMarshal = craneLib.buildPackage (
-            withArtifacts
-            // {
+            extraFilesets = [
+              (lib.fileset.fileFilter (file: file.hasExt "yaml") ./crates)
+              ./crates/git-marshal-core/tests/commit
+              ./crates/git-marshal/tests/branch_name
+              ./crates/git-marshal/tests/fixtures
+              ./crates/git-marshal/tests/guard
+              ./crates/git-marshal/tests/push_mode
+            ];
+            nextestArgs = "--no-fail-fast";
+            extraPackageArgs = {
               pname = "git-marshal";
-              doCheck = false;
               meta = {
                 description = "Pull request, stack, and merge-train tooling";
                 license = lib.licenses.asl20;
                 mainProgram = "git-marshal";
               };
-            }
-          );
+            };
+            extraNextestArgs = {
+              nativeCheckInputs = [ pkgs.git ];
+            };
+          };
         in
         {
           _module.args.cargoWorkspace = {
-            inherit
-              craneLib
-              workspaceVersion
-              commonArgs
-              cargoArtifacts
-              withArtifacts
-              ;
+            inherit workspaceVersion craneChecks;
           };
 
           packages = {
-            git-marshal = gitMarshal;
+            git-marshal = craneChecks.package;
             default = config.packages.git-marshal;
           };
         };
