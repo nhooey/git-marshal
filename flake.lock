@@ -1,5 +1,31 @@
 {
   "nodes": {
+    "cli-plugins": {
+      "inputs": {
+        "flake-parts": [
+          "flake-parts"
+        ],
+        "nixpkgs": [
+          "nixpkgs"
+        ],
+        "systems": [
+          "systems"
+        ]
+      },
+      "locked": {
+        "lastModified": 1797163157,
+        "narHash": "sha256-++fDcFkSRiSXvp+DfmkUGNWNq1xfkl11K69UxxCKpKs=",
+        "owner": "nhooey",
+        "repo": "cli-plugins",
+        "rev": "1141617b1f6155eb5a0a0b85891ae3fc1f819be1",
+        "type": "github"
+      },
+      "original": {
+        "owner": "nhooey",
+        "repo": "cli-plugins",
+        "type": "github"
+      }
+    },
     "crane": {
       "locked": {
         "lastModified": 1796168165,
@@ -53,6 +79,7 @@
     },
     "root": {
       "inputs": {
+        "cli-plugins": "cli-plugins",
         "crane": "crane",
         "flake-parts": "flake-parts",
         "nixpkgs": "nixpkgs",
