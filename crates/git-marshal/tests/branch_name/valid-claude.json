@@ -1,0 +1,6 @@
+{
+  "tool_name": "Bash",
+  "tool_input": {
+    "command": "git switch -c add-push-mode-guard"
+  }
+}

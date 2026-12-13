@@ -35,13 +35,24 @@ pub fn mode_from_preferences(texts: &[String]) -> GuardMode {
     }
 }
 
-/// Parsed command line and optional working directory extracted from a Claude
-/// Code (`Bash` / `tool_input.command`) or Antigravity (`run_command` /
-/// `tool_input.CommandLine`) PreToolUse JSON payload.
+/// Harness vocabulary detected from a PreToolUse hook JSON payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HookHarness {
+    /// Claude Code (`Bash` / `tool_input.command`); supports `ask`.
+    ClaudeCode,
+    /// Antigravity (`run_command` / `tool_input.CommandLine`); falls back from
+    /// `ask` to `remind` (`additionalContext`).
+    Antigravity,
+}
+
+/// Parsed command line, optional working directory, and harness vocabulary
+/// extracted from a Claude Code (`Bash` / `tool_input.command`) or Antigravity
+/// (`run_command` / `tool_input.CommandLine`) PreToolUse JSON payload.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HookCommandInput {
     pub command_line: String,
     pub cwd: Option<String>,
+    pub harness: HookHarness,
 }
 
 /// Extracts the shell command line from a Claude Code (`Bash`,
@@ -53,19 +64,32 @@ pub struct HookCommandInput {
 #[must_use]
 pub fn extract_hook_command(payload_json: &str) -> Option<HookCommandInput> {
     let parsed: serde_json::Value = serde_json::from_str(payload_json).ok()?;
-    if let Some(tool_name) = parsed.get("tool_name").and_then(serde_json::Value::as_str)
-        && tool_name != "Bash"
-        && tool_name != "run_command"
+    let tool_name = parsed.get("tool_name").and_then(serde_json::Value::as_str);
+    if let Some(name) = tool_name
+        && name != "Bash"
+        && name != "run_command"
     {
         return None;
     }
 
     let tool_input = parsed.get("tool_input")?;
-    let command_line = tool_input
+    let (command_line, harness) = if let Some(cmd) = tool_input
         .get("command")
-        .or_else(|| tool_input.get("CommandLine"))
-        .and_then(serde_json::Value::as_str)?
-        .to_owned();
+        .and_then(serde_json::Value::as_str)
+    {
+        (cmd.to_owned(), HookHarness::ClaudeCode)
+    } else {
+        let cmd = tool_input
+            .get("CommandLine")
+            .and_then(serde_json::Value::as_str)?;
+        (cmd.to_owned(), HookHarness::Antigravity)
+    };
+
+    let harness = match tool_name {
+        Some("run_command") => HookHarness::Antigravity,
+        Some("Bash") => HookHarness::ClaudeCode,
+        _ => harness,
+    };
 
     let cwd = parsed
         .get("cwd")
@@ -73,7 +97,34 @@ pub fn extract_hook_command(payload_json: &str) -> Option<HookCommandInput> {
         .and_then(serde_json::Value::as_str)
         .map(str::to_owned);
 
-    Some(HookCommandInput { command_line, cwd })
+    Some(HookCommandInput {
+        command_line,
+        cwd,
+        harness,
+    })
+}
+
+/// Formats a PreToolUse `ask` prompt for Claude Code, or falls back to
+/// `remind` (`additionalContext`) for harnesses without `ask` (Antigravity).
+#[must_use]
+pub fn format_hook_ask_or_remind(harness: HookHarness, reason: String) -> Option<String> {
+    let output = match harness {
+        HookHarness::ClaudeCode => HookEnvelope {
+            hook_specific_output: HookOutput::Ask {
+                hook_event_name: "PreToolUse",
+                permission_decision: "ask",
+                permission_decision_reason: reason,
+            },
+        },
+        HookHarness::Antigravity => HookEnvelope {
+            hook_specific_output: HookOutput::Remind {
+                hook_event_name: "PreToolUse",
+                additional_context: reason,
+            },
+        },
+    };
+
+    serde_json::to_string(&output).ok()
 }
 
 /// Formats a PreToolUse hook JSON envelope for `mode` and `reason`, or `None`
@@ -594,6 +645,14 @@ struct HookEnvelope {
 #[serde(untagged)]
 enum HookOutput {
     Deny {
+        #[serde(rename = "hookEventName")]
+        hook_event_name: &'static str,
+        #[serde(rename = "permissionDecision")]
+        permission_decision: &'static str,
+        #[serde(rename = "permissionDecisionReason")]
+        permission_decision_reason: String,
+    },
+    Ask {
         #[serde(rename = "hookEventName")]
         hook_event_name: &'static str,
         #[serde(rename = "permissionDecision")]

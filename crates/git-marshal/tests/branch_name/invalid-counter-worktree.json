@@ -1,0 +1,6 @@
+{
+  "tool_name": "Bash",
+  "tool_input": {
+    "command": "git worktree add -b wip-2 ../wt"
+  }
+}
