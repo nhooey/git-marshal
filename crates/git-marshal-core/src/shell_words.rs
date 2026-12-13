@@ -1,32 +1,65 @@
-//! Pure POSIX shell command tokenizer, heredoc extractor, wrapper/env
-//! unwrapper, `cd`/`pushd`/`popd` CWD tracker, and bounded recursive parser.
+//! Shell command analyzer built on `brush-parser`.
+//!
+//! Walks the real POSIX/Bash AST to extract:
+//! - Flattened `SimpleCommand` list with unwrapped words, wrappers (`env`, `sudo`,
+//!   `time`, `command`, `builtin`, `exec`), env assignments, and redirections
+//! - Stripped heredoc blocks (`<<`, `<<-`, quoted and unquoted delimiters)
+//! - Effective working-directory tracking across `cd`, `pushd`, `popd`, `env -C`,
+//!   and `sudo -D`
+//! - Bounded recursion into subshells `(...)`, command substitutions `$(...)` and
+//!   backticks, process substitutions `<(...)` / `>(...)`, and `sh -c` / `bash -lc`
+//!   strings up to `max_depth` (default 4).
 
-/// Maximum recursion depth for subshells, command substitutions, and
-/// `sh -c`/`bash -lc` invocations.
-pub const MAX_RECURSION_DEPTH: usize = 4;
+use std::io::Cursor;
 
-/// A single shell redirection attached to a simple command.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Redirection {
-    pub op: String,
-    pub target: String,
-}
+use brush_parser::ast::{
+    self, AndOr, AssignmentValue, Command, CommandPrefixOrSuffixItem, CompoundCommand,
+    CompoundList, IoFileRedirectKind, IoFileRedirectTarget, IoRedirect, Pipeline,
+    ProcessSubstitutionKind,
+};
+use brush_parser::word::{self, WordPiece, WordPieceWithSource};
+use brush_parser::{Parser, ParserOptions};
+use serde::{Deserialize, Serialize};
 
-/// A parsed heredoc body stripped from the command stream.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ParsedHeredoc {
+pub const DEFAULT_MAX_DEPTH: usize = 4;
+
+const SHELL_WRAPPERS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh"];
+const WRAPPERS: &[&str] = &["env", "sudo", "time", "command", "builtin", "exec"];
+const ENV_VALUE_FLAGS: &[&str] = &["-u", "--unset", "-C", "--chdir", "-S", "--split-string"];
+const ENV_BOOL_FLAGS: &[&str] = &[
+    "-i",
+    "-",
+    "-0",
+    "--null",
+    "-v",
+    "--debug",
+    "--ignore-environment",
+];
+const SUDO_VALUE_FLAGS: &[&str] = &[
+    "-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-U", "-T", "--user", "--group", "--chdir",
+];
+const SUDO_BOOL_FLAGS: &[&str] = &[
+    "-A", "-b", "-E", "-H", "-i", "-k", "-K", "-n", "-P", "-S", "-s", "-v",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Heredoc {
     pub delimiter: String,
     pub strip_tabs: bool,
     pub quoted: bool,
     pub body: String,
 }
 
-/// A single extracted simple command with unwrapped wrappers, env assignments,
-/// redirections, tracked working directory, recursion depth, and preceding
-/// list/pipeline operator.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ParsedCommand {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Redirection {
+    pub op: String,
+    pub target: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SimpleCommand {
     pub words: Vec<String>,
+    pub raw_words: Vec<String>,
     pub wrappers: Vec<String>,
     pub env: Vec<(String, String)>,
     pub redirections: Vec<Redirection>,
@@ -35,850 +68,840 @@ pub struct ParsedCommand {
     pub operator_before: String,
 }
 
-/// Full result of parsing a shell command string.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct ShellParseResult {
-    pub commands: Vec<ParsedCommand>,
-    pub heredocs: Vec<ParsedHeredoc>,
+impl SimpleCommand {
+    pub fn argv0(&self) -> &str {
+        self.words.first().map(|w| posix_basename(w)).unwrap_or("")
+    }
 }
 
-/// Parses `command` starting from `cwd` and optional `home` directory,
-/// returning all extracted simple commands (up to [`MAX_RECURSION_DEPTH`]) and
-/// stripped heredoc bodies.
-#[must_use]
-pub fn parse_shell_commands(command: &str, cwd: &str, home: Option<&str>) -> ShellParseResult {
-    let mut state = CwdState {
-        cwd: cwd.to_owned(),
-        oldpwd: None,
-        home: home.unwrap_or(cwd).to_owned(),
-        dir_stack: Vec::new(),
-    };
-    let mut out = ShellParseResult::default();
-    parse_into(command, 0, &mut state, &mut out);
-    out
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedShell {
+    pub commands: Vec<SimpleCommand>,
+    pub heredocs: Vec<Heredoc>,
+    pub raw: String,
 }
 
 #[derive(Debug, Clone)]
 struct CwdState {
     cwd: String,
-    oldpwd: Option<String>,
-    home: String,
-    dir_stack: Vec<String>,
+    prev_cwd: String,
+    stack: Vec<String>,
 }
 
-#[derive(Debug, Clone)]
-struct PendingHeredoc {
-    delimiter: String,
-    strip_tabs: bool,
-    quoted: bool,
+pub fn posix_basename(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
 }
 
-#[derive(Debug, Clone)]
-struct RawToken {
-    text: String,
-    quoted: bool,
-    substitutions: Vec<String>,
-}
-
-#[derive(Debug, Clone)]
-struct RawCommand {
-    tokens: Vec<RawToken>,
-    redirections: Vec<Redirection>,
-    operator_before: String,
-}
-
-fn parse_into(input: &str, depth: usize, cwd_state: &mut CwdState, out: &mut ShellParseResult) {
-    if depth > MAX_RECURSION_DEPTH {
-        return;
+pub fn posix_normpath(path: &str) -> String {
+    if path.is_empty() {
+        return String::new();
     }
-
-    let chars: Vec<char> = input.chars().collect();
-    let mut idx = 0usize;
-    let mut current_tokens: Vec<RawToken> = Vec::new();
-    let mut current_redirs: Vec<Redirection> = Vec::new();
-    let mut pending_heredocs: Vec<PendingHeredoc> = Vec::new();
-    let mut operator_before = String::new();
-
-    while idx < chars.len() {
-        let ch = chars[idx];
-
-        // Line continuation outside quotes.
-        if ch == '\\' && chars.get(idx + 1) == Some(&'\n') {
-            idx += 2;
-            continue;
-        }
-
-        // Newline terminates command and consumes queued heredoc bodies.
-        if ch == '\n' {
-            flush_raw_command(
-                &mut current_tokens,
-                &mut current_redirs,
-                &operator_before,
-                depth,
-                cwd_state,
-                out,
-            );
-            operator_before = "\n".to_owned();
-            idx += 1;
-
-            if !pending_heredocs.is_empty() {
-                let queued = std::mem::take(&mut pending_heredocs);
-                for hd in queued {
-                    let body = consume_heredoc_body(&chars, &mut idx, &hd);
-                    out.heredocs.push(ParsedHeredoc {
-                        delimiter: hd.delimiter,
-                        strip_tabs: hd.strip_tabs,
-                        quoted: hd.quoted,
-                        body,
-                    });
+    let abs = path.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in path.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if let Some(&last) = parts.last()
+                    && last != ".."
+                {
+                    parts.pop();
+                    continue;
+                }
+                if !abs {
+                    parts.push("..");
                 }
             }
-            continue;
+            other => parts.push(other),
         }
+    }
+    if abs {
+        format!("/{}", parts.join("/"))
+    } else if parts.is_empty() {
+        ".".to_string()
+    } else {
+        parts.join("/")
+    }
+}
 
-        // Horizontal whitespace.
-        if ch.is_whitespace() {
-            idx += 1;
-            continue;
-        }
+fn resolve_path(cwd: &str, target: &str, home: &str) -> String {
+    if target.is_empty() {
+        return cwd.to_string();
+    }
+    if target == "~" {
+        return if home.is_empty() {
+            "~".to_string()
+        } else {
+            posix_normpath(home)
+        };
+    }
+    if let Some(rest) = target.strip_prefix("~/") {
+        return if home.is_empty() {
+            posix_normpath(target)
+        } else {
+            posix_normpath(&format!("{home}/{rest}"))
+        };
+    }
+    if target.starts_with('/') {
+        return posix_normpath(target);
+    }
+    if cwd.is_empty() {
+        posix_normpath(target)
+    } else {
+        posix_normpath(&format!("{cwd}/{target}"))
+    }
+}
 
-        // Shell comment at token start.
-        if ch == '#' {
-            while idx < chars.len() && chars[idx] != '\n' {
-                idx += 1;
-            }
-            continue;
-        }
-
-        // Subshell `(...)`.
-        if ch == '(' {
-            flush_raw_command(
-                &mut current_tokens,
-                &mut current_redirs,
-                &operator_before,
-                depth,
-                cwd_state,
-                out,
-            );
-            let inner = extract_balanced_group(&chars, &mut idx, '(', ')');
-            if depth < MAX_RECURSION_DEPTH {
-                let mut sub_state = cwd_state.clone();
-                parse_into(&inner, depth + 1, &mut sub_state, out);
-            }
-            continue;
-        }
-
-        if ch == ')' {
-            idx += 1;
-            continue;
-        }
-
-        // Command separators (`&&`, `||`, `;`, `|`, `&`).
-        if matches!(ch, ';' | '|' | '&') {
-            flush_raw_command(
-                &mut current_tokens,
-                &mut current_redirs,
-                &operator_before,
-                depth,
-                cwd_state,
-                out,
-            );
-            if ch == '&' && chars.get(idx + 1) == Some(&'&') {
-                operator_before = "&&".to_owned();
-                idx += 2;
-            } else if ch == '|' && chars.get(idx + 1) == Some(&'|') {
-                operator_before = "||".to_owned();
-                idx += 2;
-            } else {
-                operator_before = ch.to_string();
-                idx += 1;
-            }
-            continue;
-        }
-
-        // Redirections (with optional leading file descriptor digits).
-        if let Some((op, is_heredoc, strip_tabs)) = try_read_redirection_op(&chars, &mut idx) {
-            skip_horizontal_ws(&chars, &mut idx);
-            if let Some(target_tok) = read_word(&chars, &mut idx) {
-                if is_heredoc {
-                    pending_heredocs.push(PendingHeredoc {
-                        delimiter: target_tok.text.clone(),
-                        strip_tabs,
-                        quoted: target_tok.quoted,
-                    });
+fn update_cwd(words: &[String], state: &CwdState, home: &str) -> CwdState {
+    let Some(first) = words.first() else {
+        return state.clone();
+    };
+    match posix_basename(first) {
+        "cd" => {
+            let args = &words[1..];
+            let mut idx = 0;
+            while idx < args.len() && args[idx].starts_with('-') && args[idx] != "-" {
+                if args[idx] == "--" {
+                    idx += 1;
+                    break;
                 }
-                current_redirs.push(Redirection {
-                    op,
-                    target: target_tok.text,
-                });
+                idx += 1;
             }
-            continue;
+            if idx >= args.len() {
+                let target = if home.is_empty() {
+                    "~".to_string()
+                } else {
+                    posix_normpath(home)
+                };
+                return CwdState {
+                    cwd: target,
+                    prev_cwd: state.cwd.clone(),
+                    stack: state.stack.clone(),
+                };
+            }
+            let raw_target = &args[idx];
+            if raw_target == "-" {
+                if !state.prev_cwd.is_empty() {
+                    return CwdState {
+                        cwd: state.prev_cwd.clone(),
+                        prev_cwd: state.cwd.clone(),
+                        stack: state.stack.clone(),
+                    };
+                }
+                return state.clone();
+            }
+            CwdState {
+                cwd: resolve_path(&state.cwd, raw_target, home),
+                prev_cwd: state.cwd.clone(),
+                stack: state.stack.clone(),
+            }
         }
-
-        // Regular word token.
-        if let Some(tok) = read_word(&chars, &mut idx) {
-            current_tokens.push(tok);
-        } else {
-            idx += 1;
+        "pushd" => {
+            let args = &words[1..];
+            let mut idx = 0;
+            while idx < args.len() && (args[idx] == "-n" || args[idx] == "--") {
+                let stop = args[idx] == "--";
+                idx += 1;
+                if stop {
+                    break;
+                }
+            }
+            if idx < args.len() {
+                let new_cwd = resolve_path(&state.cwd, &args[idx], home);
+                let mut stack = vec![state.cwd.clone()];
+                stack.extend(state.stack.iter().cloned());
+                return CwdState {
+                    cwd: new_cwd,
+                    prev_cwd: state.cwd.clone(),
+                    stack,
+                };
+            }
+            state.clone()
         }
-    }
-
-    flush_raw_command(
-        &mut current_tokens,
-        &mut current_redirs,
-        &operator_before,
-        depth,
-        cwd_state,
-        out,
-    );
-}
-
-fn flush_raw_command(
-    tokens: &mut Vec<RawToken>,
-    redirs: &mut Vec<Redirection>,
-    operator_before: &str,
-    depth: usize,
-    cwd_state: &mut CwdState,
-    out: &mut ShellParseResult,
-) {
-    if tokens.is_empty() && redirs.is_empty() {
-        return;
-    }
-
-    let raw = RawCommand {
-        tokens: std::mem::take(tokens),
-        redirections: std::mem::take(redirs),
-        operator_before: operator_before.to_owned(),
-    };
-
-    let all_substs: Vec<String> = raw
-        .tokens
-        .iter()
-        .flat_map(|t| t.substitutions.iter().cloned())
-        .collect();
-
-    let raw_words: Vec<String> = raw.tokens.into_iter().map(|t| t.text).collect();
-    let trimmed_words = strip_leading_keywords(&raw_words);
-    if trimmed_words.is_empty() {
-        return;
-    }
-
-    let unwrapped = unwrap_wrappers_and_env(trimmed_words);
-    if unwrapped.words.is_empty() {
-        return;
-    }
-
-    let cmd_cwd = unwrapped.scoped_chdir.as_deref().map_or_else(
-        || cwd_state.cwd.clone(),
-        |dir| normalize_posix_path(&cwd_state.cwd, dir),
-    );
-
-    let shell_c_script = extract_shell_c_script(&unwrapped.words);
-
-    let parsed_cmd = ParsedCommand {
-        words: unwrapped.words.clone(),
-        wrappers: unwrapped.wrappers,
-        env: unwrapped.env,
-        redirections: raw.redirections,
-        cwd: cmd_cwd.clone(),
-        depth,
-        operator_before: raw.operator_before,
-    };
-    out.commands.push(parsed_cmd);
-
-    // Update persistent CWD state for `cd`/`pushd`/`popd` (when not scoped by `env -C`).
-    if unwrapped.scoped_chdir.is_none() {
-        apply_cwd_builtin(&unwrapped.words, cwd_state);
-    }
-
-    // Recurse into command substitutions found inside words.
-    if depth < MAX_RECURSION_DEPTH {
-        for subst in all_substs {
-            let mut sub_state = cwd_state.clone();
-            sub_state.cwd = cmd_cwd.clone();
-            parse_into(&subst, depth + 1, &mut sub_state, out);
+        "popd" => {
+            if let Some((top, rest)) = state.stack.split_first() {
+                return CwdState {
+                    cwd: top.clone(),
+                    prev_cwd: state.cwd.clone(),
+                    stack: rest.to_vec(),
+                };
+            }
+            state.clone()
         }
-
-        if let Some(script) = shell_c_script {
-            let mut sub_state = cwd_state.clone();
-            sub_state.cwd = cmd_cwd;
-            parse_into(&script, depth + 1, &mut sub_state, out);
-        }
+        _ => state.clone(),
     }
 }
 
-fn strip_leading_keywords(words: &[String]) -> &[String] {
-    const LEADING_KEYWORDS: &[&str] = &[
-        "if", "then", "else", "elif", "fi", "do", "done", "while", "until", "for", "case", "esac",
-        "{", "}", "!",
-    ];
-    let mut slice = words;
-    while let Some((first, rest)) = slice.split_first() {
-        if LEADING_KEYWORDS.contains(&first.as_str()) {
-            slice = rest;
-        } else {
-            break;
-        }
+fn is_env_assignment(word: &str) -> Option<(String, String)> {
+    let (key, val) = word.split_once('=')?;
+    let mut chars = key.chars();
+    let first = chars.next()?;
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return None;
     }
-    slice
+    if !chars.all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return None;
+    }
+    Some((key.to_string(), val.to_string()))
 }
 
-struct UnwrappedCommand {
+struct StrippedCommand {
     words: Vec<String>,
     wrappers: Vec<String>,
     env: Vec<(String, String)>,
-    scoped_chdir: Option<String>,
+    cwd: String,
 }
 
-fn unwrap_wrappers_and_env(words: &[String]) -> UnwrappedCommand {
-    let mut wrappers = Vec::new();
-    let mut env = Vec::new();
-    let mut scoped_chdir: Option<String> = None;
-    let mut idx = 0usize;
+fn strip_wrappers(
+    raw_words: &[String],
+    initial_wrappers: &[String],
+    initial_env: &[(String, String)],
+    cwd: &str,
+    home: &str,
+) -> StrippedCommand {
+    let mut idx = 0;
+    let n = raw_words.len();
+    let mut wrappers = initial_wrappers.to_vec();
+    let mut env = initial_env.to_vec();
+    let mut eff_cwd = cwd.to_string();
 
-    loop {
-        // Consume leading `VAR=val` assignments.
-        while idx < words.len() {
-            if let Some((k, v)) = split_env_assignment(&words[idx]) {
-                env.push((k.to_owned(), v.to_owned()));
-                idx += 1;
-            } else {
-                break;
-            }
+    while idx < n {
+        let head = &raw_words[idx];
+        if let Some((k, v)) = is_env_assignment(head) {
+            env.push((k, v));
+            idx += 1;
+            continue;
         }
-
-        let Some(program) = words.get(idx) else {
+        let base = posix_basename(head);
+        if !WRAPPERS.contains(&base) {
             break;
-        };
-        let bin = program.rsplit('/').next().unwrap_or(program.as_str());
-
-        match bin {
+        }
+        match base {
             "env" => {
-                wrappers.push("env".to_owned());
+                wrappers.push("env".to_string());
                 idx += 1;
-                while idx < words.len() {
-                    let arg = words[idx].as_str();
-                    if arg == "--" {
+                while idx < n {
+                    let tok = &raw_words[idx];
+                    if tok == "--" {
                         idx += 1;
                         break;
                     }
-                    if arg == "-C" || arg == "--chdir" {
-                        if let Some(dir) = words.get(idx + 1) {
-                            scoped_chdir = Some(dir.clone());
+                    if ENV_VALUE_FLAGS.contains(&tok.as_str()) {
+                        if (tok == "-C" || tok == "--chdir") && idx + 1 < n {
+                            eff_cwd = resolve_path(&eff_cwd, &raw_words[idx + 1], home);
                         }
                         idx += 2;
-                    } else if let Some(dir) = arg.strip_prefix("--chdir=") {
-                        scoped_chdir = Some(dir.to_owned());
-                        idx += 1;
-                    } else if matches!(arg, "-u" | "--unset" | "-S" | "--split-string") {
-                        idx += 2;
-                    } else if arg.starts_with('-') {
-                        idx += 1;
-                    } else if let Some((k, v)) = split_env_assignment(arg) {
-                        env.push((k.to_owned(), v.to_owned()));
-                        idx += 1;
-                    } else {
-                        break;
+                        continue;
                     }
+                    if let Some(dir) = tok.strip_prefix("--chdir=") {
+                        eff_cwd = resolve_path(&eff_cwd, dir, home);
+                        idx += 1;
+                        continue;
+                    }
+                    if tok.starts_with("--unset=") || tok.starts_with("--split-string=") {
+                        idx += 1;
+                        continue;
+                    }
+                    if ENV_BOOL_FLAGS.contains(&tok.as_str())
+                        || (tok.starts_with('-') && tok.len() > 1 && !tok.starts_with("--"))
+                    {
+                        idx += 1;
+                        continue;
+                    }
+                    if let Some((k, v)) = is_env_assignment(tok) {
+                        env.push((k, v));
+                        idx += 1;
+                        continue;
+                    }
+                    break;
                 }
             }
             "sudo" => {
-                wrappers.push("sudo".to_owned());
+                wrappers.push("sudo".to_string());
                 idx += 1;
-                while idx < words.len() {
-                    let arg = words[idx].as_str();
-                    if arg == "--" {
+                while idx < n {
+                    let tok = &raw_words[idx];
+                    if tok == "--" {
                         idx += 1;
                         break;
                     }
-                    if matches!(
-                        arg,
-                        "-u" | "-g" | "-p" | "-r" | "-t" | "-C" | "-D" | "-h" | "-T"
-                    ) {
+                    if SUDO_VALUE_FLAGS.contains(&tok.as_str()) {
+                        if (tok == "-D" || tok == "--chdir") && idx + 1 < n {
+                            eff_cwd = resolve_path(&eff_cwd, &raw_words[idx + 1], home);
+                        }
                         idx += 2;
-                    } else if arg.starts_with('-') {
-                        idx += 1;
-                    } else if let Some((k, v)) = split_env_assignment(arg) {
-                        env.push((k.to_owned(), v.to_owned()));
-                        idx += 1;
-                    } else {
-                        break;
+                        continue;
                     }
+                    if let Some(dir) = tok.strip_prefix("--chdir=") {
+                        eff_cwd = resolve_path(&eff_cwd, dir, home);
+                        idx += 1;
+                        continue;
+                    }
+                    if tok.starts_with("--user=") || tok.starts_with("--group=") {
+                        idx += 1;
+                        continue;
+                    }
+                    if SUDO_BOOL_FLAGS.contains(&tok.as_str())
+                        || (tok.starts_with('-') && tok.len() > 1 && !tok.starts_with("--"))
+                    {
+                        idx += 1;
+                        continue;
+                    }
+                    if let Some((k, v)) = is_env_assignment(tok) {
+                        env.push((k, v));
+                        idx += 1;
+                        continue;
+                    }
+                    break;
                 }
             }
             "time" => {
-                wrappers.push("time".to_owned());
+                wrappers.push("time".to_string());
                 idx += 1;
-                while idx < words.len() {
-                    let arg = words[idx].as_str();
-                    if arg == "--" {
-                        idx += 1;
-                        break;
-                    }
-                    if matches!(arg, "-f" | "-o") {
-                        idx += 2;
-                    } else if arg.starts_with('-') {
-                        idx += 1;
-                    } else {
+                while idx < n && (raw_words[idx] == "-p" || raw_words[idx] == "--") {
+                    let stop = raw_words[idx] == "--";
+                    idx += 1;
+                    if stop {
                         break;
                     }
                 }
             }
             "command" => {
-                // `command -v` and `command -V` are lookup builtins, not wrappers.
-                let mut probe = idx + 1;
+                let mut scan = idx + 1;
                 let mut is_lookup = false;
-                while probe < words.len() {
-                    let arg = words[probe].as_str();
-                    if arg == "--" {
-                        probe += 1;
-                        break;
-                    }
-                    if arg == "-v" || arg == "-V" {
+                while scan < n && raw_words[scan].starts_with('-') && raw_words[scan] != "--" {
+                    if raw_words[scan][1..].contains(['v', 'V']) {
                         is_lookup = true;
                         break;
                     }
-                    if arg.starts_with('-') {
-                        probe += 1;
-                    } else {
-                        break;
-                    }
+                    scan += 1;
                 }
                 if is_lookup {
                     break;
                 }
-                wrappers.push("command".to_owned());
-                idx = probe;
-            }
-            "builtin" | "nohup" | "noglob" => {
-                wrappers.push(bin.to_owned());
+                wrappers.push("command".to_string());
                 idx += 1;
-                if words.get(idx).is_some_and(|w| w == "--") {
+                while idx < n && (raw_words[idx] == "-p" || raw_words[idx] == "--") {
+                    let stop = raw_words[idx] == "--";
+                    idx += 1;
+                    if stop {
+                        break;
+                    }
+                }
+            }
+            "builtin" => {
+                wrappers.push("builtin".to_string());
+                idx += 1;
+                if idx < n && raw_words[idx] == "--" {
                     idx += 1;
                 }
             }
             "exec" => {
-                wrappers.push("exec".to_owned());
+                wrappers.push("exec".to_string());
                 idx += 1;
-                while idx < words.len() {
-                    let arg = words[idx].as_str();
-                    if arg == "--" {
+                while idx < n {
+                    let tok = &raw_words[idx];
+                    if tok == "--" {
                         idx += 1;
                         break;
                     }
-                    if arg == "-a" {
+                    if tok == "-a" {
                         idx += 2;
-                    } else if arg.starts_with('-') {
-                        idx += 1;
-                    } else {
-                        break;
+                        continue;
                     }
+                    if tok == "-c" || tok == "-l" {
+                        idx += 1;
+                        continue;
+                    }
+                    break;
                 }
             }
             _ => break,
         }
     }
 
-    UnwrappedCommand {
-        words: words.get(idx..).unwrap_or(&[]).to_vec(),
+    StrippedCommand {
+        words: raw_words[idx..].to_vec(),
         wrappers,
         env,
-        scoped_chdir,
+        cwd: eff_cwd,
     }
 }
 
-fn split_env_assignment(word: &str) -> Option<(&str, &str)> {
-    let (name, value) = word.split_once('=')?;
-    let mut chars = name.chars();
-    let first = chars.next()?;
-    if (first.is_ascii_alphabetic() || first == '_')
-        && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
-    {
-        Some((name, value))
-    } else {
-        None
-    }
+fn is_shell_c_flag(tok: &str) -> bool {
+    let Some(rest) = tok.strip_prefix('-') else {
+        return false;
+    };
+    !rest.is_empty() && rest.chars().all(|c| c.is_ascii_alphabetic()) && rest.contains('c')
 }
 
-fn extract_shell_c_script(words: &[String]) -> Option<String> {
-    let (program, args) = words.split_first()?;
-    let bin = program.rsplit('/').next().unwrap_or(program.as_str());
-    if !matches!(bin, "sh" | "bash" | "zsh" | "dash" | "ksh") {
+fn extract_shell_c_script(words: &[String]) -> Option<&str> {
+    let first = words.first()?;
+    if !SHELL_WRAPPERS.contains(&posix_basename(first)) {
         return None;
     }
-
-    let mut idx = 0usize;
-    while idx < args.len() {
-        let arg = args[idx].as_str();
-        if arg == "--" {
-            break;
+    let mut idx = 1;
+    while idx < words.len() {
+        let tok = &words[idx];
+        if tok == "--" {
+            return None;
         }
-        if arg == "-c" || is_short_flag_bundle_with_c(arg) {
-            return args.get(idx + 1).cloned();
+        if is_shell_c_flag(tok) {
+            return words.get(idx + 1).map(String::as_str);
         }
-        if !arg.starts_with('-') {
-            break;
+        if tok.starts_with('-') {
+            idx += 1;
+            continue;
         }
-        idx += 1;
+        return None;
     }
     None
 }
 
-fn is_short_flag_bundle_with_c(arg: &str) -> bool {
-    let Some(rest) = arg.strip_prefix('-') else {
-        return false;
-    };
-    !rest.is_empty()
-        && !rest.starts_with('-')
-        && rest.bytes().all(|b| b.is_ascii_alphabetic())
-        && rest.contains('c')
-}
-
-fn apply_cwd_builtin(words: &[String], state: &mut CwdState) {
-    let Some((cmd, args)) = words.split_first() else {
-        return;
-    };
-    match cmd.as_str() {
-        "cd" => {
-            let target = args
-                .iter()
-                .find(|arg| arg.as_str() != "-L" && arg.as_str() != "-P" && arg.as_str() != "--");
-            match target.map(String::as_str) {
-                None | Some("~") => {
-                    state.oldpwd = Some(state.cwd.clone());
-                    state.cwd = state.home.clone();
+fn eval_word_pieces(
+    raw: &str,
+    pieces: &[WordPieceWithSource],
+    out: &mut String,
+    subs: &mut Vec<String>,
+) {
+    for wp in pieces {
+        match &wp.piece {
+            WordPiece::Text(s) | WordPiece::SingleQuotedText(s) | WordPiece::AnsiCQuotedText(s) => {
+                out.push_str(s)
+            }
+            WordPiece::DoubleQuotedSequence(inner)
+            | WordPiece::GettextDoubleQuotedSequence(inner) => {
+                eval_word_pieces(raw, inner, out, subs);
+            }
+            WordPiece::CommandSubstitution(cmd) => {
+                subs.push(cmd.clone());
+                out.push_str("$(");
+                out.push_str(cmd);
+                out.push(')');
+            }
+            WordPiece::BackquotedCommandSubstitution(cmd) => {
+                subs.push(cmd.clone());
+                out.push('`');
+                out.push_str(cmd);
+                out.push('`');
+            }
+            WordPiece::EscapeSequence(s) => {
+                let unescaped = s.strip_prefix('\\').unwrap_or(s);
+                if unescaped != "\n" {
+                    out.push_str(unescaped);
                 }
-                Some("-") => {
-                    if let Some(prev) = state.oldpwd.replace(state.cwd.clone()) {
-                        state.cwd = prev;
-                    }
-                }
-                Some(path) => {
-                    state.oldpwd = Some(state.cwd.clone());
-                    state.cwd = normalize_posix_path(&state.cwd, path);
+            }
+            WordPiece::ArithmeticExpression(expr) => {
+                out.push_str("$((");
+                out.push_str(&expr.value);
+                out.push_str("))");
+            }
+            WordPiece::TildeExpansion(_) | WordPiece::ParameterExpansion(_) => {
+                if let Some(slice) = raw.get(wp.start_index..wp.end_index) {
+                    out.push_str(slice);
                 }
             }
         }
-        "pushd" => {
-            if let Some(target) = args.iter().find(|arg| !arg.starts_with('-')) {
-                state.dir_stack.push(state.cwd.clone());
-                state.cwd = normalize_posix_path(&state.cwd, target);
-            }
-        }
-        "popd" => {
-            if let Some(prev) = state.dir_stack.pop() {
-                state.cwd = prev;
-            }
-        }
-        _ => {}
     }
 }
 
-fn normalize_posix_path(base: &str, target: &str) -> String {
-    let combined = if target.starts_with('/') {
-        target.to_owned()
-    } else if base.ends_with('/') {
-        format!("{base}{target}")
-    } else {
-        format!("{base}/{target}")
-    };
-
-    let mut stack: Vec<&str> = Vec::new();
-    for segment in combined.split('/') {
-        match segment {
-            "" | "." => {}
-            ".." => {
-                let _ = stack.pop();
-            }
-            part => stack.push(part),
+fn unquote_word(raw: &str, subs: &mut Vec<String>) -> String {
+    match word::parse(raw, &ParserOptions::default()) {
+        Ok(pieces) => {
+            let mut out = String::new();
+            eval_word_pieces(raw, &pieces, &mut out, subs);
+            out
         }
-    }
-
-    if stack.is_empty() {
-        "/".to_owned()
-    } else {
-        format!("/{}", stack.join("/"))
+        Err(_) => brush_parser::unquote_str(raw),
     }
 }
 
-fn skip_horizontal_ws(chars: &[char], idx: &mut usize) {
-    while *idx < chars.len() && (chars[*idx] == ' ' || chars[*idx] == '\t') {
-        *idx += 1;
-    }
+struct Walker<'a> {
+    home: &'a str,
+    max_depth: usize,
+    commands: Vec<SimpleCommand>,
+    heredocs: Vec<Heredoc>,
 }
 
-fn try_read_redirection_op(chars: &[char], idx: &mut usize) -> Option<(String, bool, bool)> {
-    let start = *idx;
-    let mut pos = start;
-
-    while pos < chars.len() && chars[pos].is_ascii_digit() {
-        pos += 1;
-    }
-    let fd_prefix: String = chars[start..pos].iter().collect();
-
-    let &ch = chars.get(pos)?;
-    if ch != '<' && ch != '>' {
-        return None;
+impl<'a> Walker<'a> {
+    fn walk_str(&mut self, input: &str, state: &CwdState, depth: usize) {
+        let mut parser = Parser::new(Cursor::new(input), &ParserOptions::default());
+        let Ok(program) = parser.parse_program() else {
+            return;
+        };
+        let mut cur = state.clone();
+        for complete_cmd in &program.complete_commands {
+            self.walk_compound_list(complete_cmd, &mut cur, depth);
+        }
     }
 
-    // Bare digits must be immediately adjacent to `<` or `>`.
-    if ch == '<' {
-        if chars.get(pos + 1) == Some(&'<') && chars.get(pos + 2) == Some(&'<') {
-            *idx = pos + 3;
-            return Some((format!("{fd_prefix}<<<"), false, false));
+    fn walk_compound_list(&mut self, list: &CompoundList, state: &mut CwdState, depth: usize) {
+        let mut next_op = String::new();
+        for item in &list.0 {
+            self.walk_and_or(&item.0, state, depth, &next_op);
+            next_op = match item.1 {
+                ast::SeparatorOperator::Async => "&".to_string(),
+                ast::SeparatorOperator::Sequence => ";".to_string(),
+            };
         }
-        if chars.get(pos + 1) == Some(&'<') && chars.get(pos + 2) == Some(&'-') {
-            *idx = pos + 3;
-            return Some((format!("{fd_prefix}<<-"), true, true));
-        }
-        if chars.get(pos + 1) == Some(&'<') {
-            *idx = pos + 2;
-            return Some((format!("{fd_prefix}<<"), true, false));
-        }
-        if matches!(chars.get(pos + 1), Some('&' | '>')) {
-            let next = chars[pos + 1];
-            *idx = pos + 2;
-            return Some((format!("{fd_prefix}<{next}"), false, false));
-        }
-        *idx = pos + 1;
-        return Some((format!("{fd_prefix}<"), false, false));
     }
 
-    // `ch == '>'`
-    if chars.get(pos + 1) == Some(&'>') {
-        *idx = pos + 2;
-        return Some((format!("{fd_prefix}>>"), false, false));
-    }
-    if matches!(chars.get(pos + 1), Some('&' | '|')) {
-        let next = chars[pos + 1];
-        *idx = pos + 2;
-        return Some((format!("{fd_prefix}>{next}"), false, false));
-    }
-    *idx = pos + 1;
-    Some((format!("{fd_prefix}>"), false, false))
-}
-
-fn read_word(chars: &[char], idx: &mut usize) -> Option<RawToken> {
-    let mut text = String::new();
-    let mut quoted = false;
-    let mut substitutions = Vec::new();
-    let mut consumed = false;
-
-    while *idx < chars.len() {
-        let ch = chars[*idx];
-
-        if ch == '\\' && chars.get(*idx + 1) == Some(&'\n') {
-            *idx += 2;
-            continue;
-        }
-
-        if ch.is_whitespace() || matches!(ch, ';' | '|' | '&' | '(' | ')' | '<' | '>') {
-            break;
-        }
-
-        consumed = true;
-        match ch {
-            '\'' => {
-                quoted = true;
-                *idx += 1;
-                while *idx < chars.len() && chars[*idx] != '\'' {
-                    text.push(chars[*idx]);
-                    *idx += 1;
-                }
-                if *idx < chars.len() {
-                    *idx += 1;
-                }
-            }
-            '"' => {
-                quoted = true;
-                *idx += 1;
-                while *idx < chars.len() && chars[*idx] != '"' {
-                    let cur = chars[*idx];
-                    if cur == '\\' && *idx + 1 < chars.len() {
-                        let next = chars[*idx + 1];
-                        if next == '\n' {
-                            *idx += 2;
-                        } else if matches!(next, '"' | '\\' | '$' | '`') {
-                            text.push(next);
-                            *idx += 2;
-                        } else {
-                            text.push('\\');
-                            text.push(next);
-                            *idx += 2;
-                        }
-                    } else if cur == '$' && chars.get(*idx + 1) == Some(&'(') {
-                        *idx += 1;
-                        let inner = extract_balanced_group(chars, idx, '(', ')');
-                        text.push_str("$(");
-                        text.push_str(&inner);
-                        text.push(')');
-                        substitutions.push(inner);
-                    } else if cur == '`' {
-                        let inner = extract_backtick(chars, idx);
-                        text.push('`');
-                        text.push_str(&inner);
-                        text.push('`');
-                        substitutions.push(inner);
-                    } else {
-                        text.push(cur);
-                        *idx += 1;
-                    }
-                }
-                if *idx < chars.len() {
-                    *idx += 1;
-                }
-            }
-            '\\' => {
-                quoted = true;
-                if *idx + 1 < chars.len() {
-                    text.push(chars[*idx + 1]);
-                    *idx += 2;
-                } else {
-                    *idx += 1;
-                }
-            }
-            '$' if chars.get(*idx + 1) == Some(&'(') => {
-                *idx += 1;
-                let inner = extract_balanced_group(chars, idx, '(', ')');
-                text.push_str("$(");
-                text.push_str(&inner);
-                text.push(')');
-                substitutions.push(inner);
-            }
-            '`' => {
-                let inner = extract_backtick(chars, idx);
-                text.push('`');
-                text.push_str(&inner);
-                text.push('`');
-                substitutions.push(inner);
-            }
-            other => {
-                text.push(other);
-                *idx += 1;
+    fn walk_and_or(
+        &mut self,
+        list: &ast::AndOrList,
+        state: &mut CwdState,
+        depth: usize,
+        initial_op: &str,
+    ) {
+        self.walk_pipeline(&list.first, state, depth, initial_op);
+        for item in &list.additional {
+            match item {
+                AndOr::And(pipeline) => self.walk_pipeline(pipeline, state, depth, "&&"),
+                AndOr::Or(pipeline) => self.walk_pipeline(pipeline, state, depth, "||"),
             }
         }
     }
 
-    consumed.then_some(RawToken {
-        text,
-        quoted,
-        substitutions,
-    })
-}
-
-fn extract_balanced_group(chars: &[char], idx: &mut usize, open: char, close: char) -> String {
-    let mut inner = String::new();
-    if chars.get(*idx) != Some(&open) {
-        return inner;
-    }
-    *idx += 1;
-    let mut depth = 1usize;
-    let mut in_single = false;
-    let mut in_double = false;
-
-    while *idx < chars.len() && depth > 0 {
-        let ch = chars[*idx];
-        if in_single {
-            if ch == '\'' {
-                in_single = false;
-            }
-            inner.push(ch);
-            *idx += 1;
-        } else if in_double {
-            if ch == '\\' && *idx + 1 < chars.len() {
-                inner.push(ch);
-                inner.push(chars[*idx + 1]);
-                *idx += 2;
-            } else {
-                if ch == '"' {
-                    in_double = false;
-                }
-                inner.push(ch);
-                *idx += 1;
-            }
+    fn walk_pipeline(
+        &mut self,
+        pipeline: &Pipeline,
+        state: &mut CwdState,
+        depth: usize,
+        initial_op: &str,
+    ) {
+        let in_pipe = pipeline.seq.len() > 1;
+        let initial_wrappers: Vec<String> = if pipeline.timed.is_some() {
+            vec!["time".to_string()]
         } else {
-            if ch == '\\' && *idx + 1 < chars.len() {
-                inner.push(ch);
-                inner.push(chars[*idx + 1]);
-                *idx += 2;
-                continue;
-            }
-            if ch == '\'' {
-                in_single = true;
-                inner.push(ch);
-                *idx += 1;
-            } else if ch == '"' {
-                in_double = true;
-                inner.push(ch);
-                *idx += 1;
-            } else if ch == open {
-                depth += 1;
-                inner.push(ch);
-                *idx += 1;
-            } else if ch == close {
-                depth -= 1;
-                if depth > 0 {
-                    inner.push(ch);
-                }
-                *idx += 1;
-            } else {
-                inner.push(ch);
-                *idx += 1;
-            }
-        }
-    }
-
-    inner
-}
-
-fn extract_backtick(chars: &[char], idx: &mut usize) -> String {
-    let mut inner = String::new();
-    if chars.get(*idx) != Some(&'`') {
-        return inner;
-    }
-    *idx += 1;
-    while *idx < chars.len() && chars[*idx] != '`' {
-        if chars[*idx] == '\\' && *idx + 1 < chars.len() {
-            inner.push(chars[*idx + 1]);
-            *idx += 2;
-        } else {
-            inner.push(chars[*idx]);
-            *idx += 1;
-        }
-    }
-    if *idx < chars.len() {
-        *idx += 1;
-    }
-    inner
-}
-
-fn consume_heredoc_body(chars: &[char], idx: &mut usize, hd: &PendingHeredoc) -> String {
-    let mut body = String::new();
-    while *idx < chars.len() {
-        let line_start = *idx;
-        while *idx < chars.len() && chars[*idx] != '\n' {
-            *idx += 1;
-        }
-        let has_newline = *idx < chars.len() && chars[*idx] == '\n';
-        let raw_line: String = chars[line_start..*idx].iter().collect();
-        if has_newline {
-            *idx += 1;
-        }
-
-        let stripped_line = if hd.strip_tabs {
-            raw_line.trim_start_matches('\t')
-        } else {
-            raw_line.as_str()
+            Vec::new()
         };
 
-        if stripped_line == hd.delimiter {
-            break;
-        }
-
-        body.push_str(stripped_line);
-        if has_newline {
-            body.push('\n');
+        for (i, cmd) in pipeline.seq.iter().enumerate() {
+            let op_before = if i == 0 { initial_op } else { "|" };
+            let wrappers = if i == 0 { &initial_wrappers[..] } else { &[] };
+            let mut local_state = state.clone();
+            let target_state = if in_pipe {
+                &mut local_state
+            } else {
+                &mut *state
+            };
+            self.walk_command(cmd, target_state, depth, op_before, wrappers);
         }
     }
-    body
+
+    fn walk_command(
+        &mut self,
+        cmd: &Command,
+        state: &mut CwdState,
+        depth: usize,
+        op_before: &str,
+        initial_wrappers: &[String],
+    ) {
+        match cmd {
+            Command::Simple(simple) => {
+                self.walk_simple(simple, state, depth, op_before, initial_wrappers);
+            }
+            Command::Compound(compound, redirects) => {
+                if let Some(list) = redirects {
+                    let mut dummy_redirs = Vec::new();
+                    let mut dummy_subs = Vec::new();
+                    let mut proc_subs = Vec::new();
+                    for redir in &list.0 {
+                        self.collect_redirect(
+                            redir,
+                            &mut dummy_redirs,
+                            &mut dummy_subs,
+                            &mut proc_subs,
+                        );
+                    }
+                    self.recurse_subs(&dummy_subs, &proc_subs, state, depth);
+                }
+                self.walk_compound(compound, state, depth);
+            }
+            Command::Function(func) => {
+                let mut body_state = state.clone();
+                if depth < self.max_depth {
+                    self.walk_compound(&func.body.0, &mut body_state, depth + 1);
+                }
+            }
+        }
+    }
+
+    fn walk_compound(&mut self, compound: &CompoundCommand, state: &mut CwdState, depth: usize) {
+        match compound {
+            CompoundCommand::Subshell(sub) => {
+                if depth < self.max_depth {
+                    let mut sub_state = state.clone();
+                    self.walk_compound_list(&sub.list, &mut sub_state, depth + 1);
+                }
+            }
+            CompoundCommand::BraceGroup(bg) => {
+                self.walk_compound_list(&bg.list, state, depth);
+            }
+            CompoundCommand::IfClause(ic) => {
+                self.walk_compound_list(&ic.condition, state, depth);
+                self.walk_compound_list(&ic.then, state, depth);
+                if let Some(elses) = &ic.elses {
+                    for el in elses {
+                        if let Some(cond) = &el.condition {
+                            self.walk_compound_list(cond, state, depth);
+                        }
+                        self.walk_compound_list(&el.body, state, depth);
+                    }
+                }
+            }
+            CompoundCommand::WhileClause(wc) | CompoundCommand::UntilClause(wc) => {
+                self.walk_compound_list(&wc.0, state, depth);
+                self.walk_compound_list(&wc.1.list, state, depth);
+            }
+            CompoundCommand::ForClause(fc) => {
+                self.walk_compound_list(&fc.body.list, state, depth);
+            }
+            CompoundCommand::ArithmeticForClause(afc) => {
+                self.walk_compound_list(&afc.body.list, state, depth);
+            }
+            CompoundCommand::CaseClause(cc) => {
+                for item in &cc.cases {
+                    if let Some(cmd_list) = &item.cmd {
+                        self.walk_compound_list(cmd_list, state, depth);
+                    }
+                }
+            }
+            CompoundCommand::Coprocess(coproc) => {
+                let mut sub_state = state.clone();
+                self.walk_command(&coproc.body, &mut sub_state, depth, "", &[]);
+            }
+            CompoundCommand::Arithmetic(_) | CompoundCommand::ExtendedTest(_) => {}
+        }
+    }
+
+    fn collect_redirect(
+        &mut self,
+        redir: &IoRedirect,
+        out: &mut Vec<Redirection>,
+        subs: &mut Vec<String>,
+        proc_subs: &mut Vec<ast::SubshellCommand>,
+    ) {
+        match redir {
+            IoRedirect::File(fd, kind, target) => {
+                let op = match fd {
+                    Some(n) => format!("{n}{kind}"),
+                    None => kind.to_string(),
+                };
+                let target_str = match target {
+                    IoFileRedirectTarget::Filename(w) | IoFileRedirectTarget::Duplicate(w) => {
+                        unquote_word(&w.value, subs)
+                    }
+                    IoFileRedirectTarget::Fd(n) => n.to_string(),
+                    IoFileRedirectTarget::ProcessSubstitution(pk, sub) => {
+                        proc_subs.push(sub.clone());
+                        format!("{pk}({sub})")
+                    }
+                };
+                out.push(Redirection {
+                    op,
+                    target: target_str,
+                });
+            }
+            IoRedirect::OutputAndError(word, append) => {
+                let op = if *append { "&>>" } else { "&>" }.to_string();
+                let target = unquote_word(&word.value, subs);
+                out.push(Redirection { op, target });
+            }
+            IoRedirect::HereString(fd, word) => {
+                let op = match fd {
+                    Some(n) => format!("{n}<<<"),
+                    None => "<<<".to_string(),
+                };
+                let target = unquote_word(&word.value, subs);
+                out.push(Redirection { op, target });
+            }
+            IoRedirect::HereDocument(fd, hd) => {
+                let op_base = if hd.remove_tabs { "<<-" } else { "<<" };
+                let op = match fd {
+                    Some(n) => format!("{n}{op_base}"),
+                    None => op_base.to_string(),
+                };
+                let delim = brush_parser::unquote_str(&hd.here_end.value);
+                out.push(Redirection {
+                    op,
+                    target: delim.clone(),
+                });
+                self.heredocs.push(Heredoc {
+                    delimiter: delim,
+                    strip_tabs: hd.remove_tabs,
+                    quoted: !hd.requires_expansion,
+                    body: hd.doc.value.clone(),
+                });
+            }
+        }
+    }
+
+    fn recurse_subs(
+        &mut self,
+        str_subs: &[String],
+        proc_subs: &[ast::SubshellCommand],
+        state: &CwdState,
+        depth: usize,
+    ) {
+        if depth >= self.max_depth {
+            return;
+        }
+        for sub_str in str_subs {
+            self.walk_str(sub_str, state, depth + 1);
+        }
+        for proc_sub in proc_subs {
+            let mut sub_state = state.clone();
+            self.walk_compound_list(&proc_sub.list, &mut sub_state, depth + 1);
+        }
+    }
+
+    fn walk_simple(
+        &mut self,
+        simple: &ast::SimpleCommand,
+        state: &mut CwdState,
+        depth: usize,
+        op_before: &str,
+        initial_wrappers: &[String],
+    ) {
+        let mut raw_words: Vec<String> = Vec::new();
+        let mut env: Vec<(String, String)> = Vec::new();
+        let mut redirections: Vec<Redirection> = Vec::new();
+        let mut subs: Vec<String> = Vec::new();
+        let mut proc_subs: Vec<ast::SubshellCommand> = Vec::new();
+
+        if let Some(prefix) = &simple.prefix {
+            for item in &prefix.0 {
+                match item {
+                    CommandPrefixOrSuffixItem::IoRedirect(r) => {
+                        self.collect_redirect(r, &mut redirections, &mut subs, &mut proc_subs);
+                    }
+                    CommandPrefixOrSuffixItem::AssignmentWord(assign, _) => {
+                        let val_str = match &assign.value {
+                            AssignmentValue::Scalar(w) => unquote_word(&w.value, &mut subs),
+                            AssignmentValue::Array(_) => assign.value.to_string(),
+                        };
+                        env.push((assign.name.base_name().to_string(), val_str));
+                    }
+                    CommandPrefixOrSuffixItem::Word(w) => {
+                        raw_words.push(unquote_word(&w.value, &mut subs));
+                    }
+                    CommandPrefixOrSuffixItem::ProcessSubstitution(pk, sub) => {
+                        proc_subs.push(sub.clone());
+                        let prefix_ch = match pk {
+                            ProcessSubstitutionKind::Read => "<",
+                            ProcessSubstitutionKind::Write => ">",
+                        };
+                        raw_words.push(format!("{prefix_ch}({})", sub.list));
+                    }
+                }
+            }
+        }
+
+        if let Some(word) = &simple.word_or_name {
+            raw_words.push(unquote_word(&word.value, &mut subs));
+        }
+
+        if let Some(suffix) = &simple.suffix {
+            for item in &suffix.0 {
+                match item {
+                    CommandPrefixOrSuffixItem::IoRedirect(r) => {
+                        self.collect_redirect(r, &mut redirections, &mut subs, &mut proc_subs);
+                    }
+                    CommandPrefixOrSuffixItem::Word(w) => {
+                        raw_words.push(unquote_word(&w.value, &mut subs));
+                    }
+                    CommandPrefixOrSuffixItem::AssignmentWord(_, w) => {
+                        raw_words.push(unquote_word(&w.value, &mut subs));
+                    }
+                    CommandPrefixOrSuffixItem::ProcessSubstitution(pk, sub) => {
+                        proc_subs.push(sub.clone());
+                        let prefix_ch = match pk {
+                            ProcessSubstitutionKind::Read => "<",
+                            ProcessSubstitutionKind::Write => ">",
+                        };
+                        raw_words.push(format!("{prefix_ch}({})", sub.list));
+                    }
+                }
+            }
+        }
+
+        let StrippedCommand {
+            words: unwrapped,
+            wrappers,
+            env: all_env,
+            cwd: eff_cwd,
+        } = strip_wrappers(&raw_words, initial_wrappers, &env, &state.cwd, self.home);
+
+        let sub_state = CwdState {
+            cwd: eff_cwd.clone(),
+            prev_cwd: state.prev_cwd.clone(),
+            stack: state.stack.clone(),
+        };
+
+        if !raw_words.is_empty() || !redirections.is_empty() {
+            self.commands.push(SimpleCommand {
+                words: unwrapped.clone(),
+                raw_words,
+                wrappers,
+                env: all_env,
+                redirections,
+                cwd: eff_cwd,
+                depth,
+                operator_before: op_before.to_string(),
+            });
+        }
+
+        self.recurse_subs(&subs, &proc_subs, &sub_state, depth);
+
+        if depth < self.max_depth
+            && let Some(script) = extract_shell_c_script(&unwrapped)
+        {
+            self.walk_str(script, &sub_state, depth + 1);
+        }
+
+        *state = update_cwd(&unwrapped, state, self.home);
+    }
+}
+
+/// Parse `command` in one pass using `brush-parser`.
+pub fn parse_commands(command: &str, cwd: &str, home: &str, max_depth: usize) -> ParsedShell {
+    let initial = CwdState {
+        cwd: if cwd.is_empty() {
+            String::new()
+        } else {
+            posix_normpath(cwd)
+        },
+        prev_cwd: String::new(),
+        stack: Vec::new(),
+    };
+    let mut walker = Walker {
+        home,
+        max_depth,
+        commands: Vec::new(),
+        heredocs: Vec::new(),
+    };
+    walker.walk_str(command, &initial, 0);
+    ParsedShell {
+        commands: walker.commands,
+        heredocs: walker.heredocs,
+        raw: command.to_string(),
+    }
+}
+
+/// True when `op` is a write redirection operator (`>`, `>>`, `>|`, `&>`, `&>>`, `1>`, ...).
+pub fn is_write_redirect(op: &str) -> bool {
+    matches!(op, ">" | ">>" | ">|" | "&>" | "&>>" | "1>" | "1>>" | "1>|")
+}
+
+pub fn redirect_kind_label(kind: &IoFileRedirectKind) -> &'static str {
+    match kind {
+        IoFileRedirectKind::Read => "<",
+        IoFileRedirectKind::Write => ">",
+        IoFileRedirectKind::Append => ">>",
+        IoFileRedirectKind::ReadAndWrite => "<>",
+        IoFileRedirectKind::Clobber => ">|",
+        IoFileRedirectKind::DuplicateInput => "<&",
+        IoFileRedirectKind::DuplicateOutput => ">&",
+    }
 }

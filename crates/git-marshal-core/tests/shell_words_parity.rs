@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use git_marshal_core::shell_words::{
-    ParsedCommand, ParsedHeredoc, Redirection, parse_shell_commands,
+    DEFAULT_MAX_DEPTH, Heredoc, Redirection, SimpleCommand, parse_commands,
 };
 use serde::Deserialize;
 
@@ -12,9 +12,16 @@ struct ParityCase {
     id: String,
     command: String,
     cwd: String,
-    home: Option<String>,
+    #[serde(default)]
+    home: String,
+    #[serde(default = "default_max_depth")]
+    max_depth: usize,
     expect_commands: Vec<ExpectedCommand>,
-    expect_heredocs: Option<Vec<ExpectedHeredoc>>,
+    expect_heredocs: Option<Vec<Heredoc>>,
+}
+
+const fn default_max_depth() -> usize {
+    DEFAULT_MAX_DEPTH
 }
 
 #[derive(Debug, Deserialize)]
@@ -22,30 +29,16 @@ struct ExpectedCommand {
     words: Vec<String>,
     wrappers: Option<Vec<String>>,
     env: Option<Vec<(String, String)>>,
-    redirections: Option<Vec<ExpectedRedirection>>,
+    redirections: Option<Vec<Redirection>>,
     cwd: Option<String>,
     depth: Option<usize>,
     operator_before: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
-struct ExpectedRedirection {
-    op: String,
-    target: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct ExpectedHeredoc {
-    delimiter: String,
-    strip_tabs: bool,
-    quoted: bool,
-    body: String,
-}
-
 fn assert_command_matches(
     case_id: &str,
     index: usize,
-    actual: &ParsedCommand,
+    actual: &SimpleCommand,
     expected: &ExpectedCommand,
 ) {
     assert_eq!(
@@ -65,15 +58,8 @@ fn assert_command_matches(
         );
     }
     if let Some(ref redirs) = expected.redirections {
-        let expected_redirs: Vec<Redirection> = redirs
-            .iter()
-            .map(|r| Redirection {
-                op: r.op.clone(),
-                target: r.target.clone(),
-            })
-            .collect();
         assert_eq!(
-            actual.redirections, expected_redirs,
+            &actual.redirections, redirs,
             "case `{case_id}` cmd[{index}] redirections mismatch"
         );
     }
@@ -112,7 +98,7 @@ fn shell_words_matches_all_shared_library_parity_cases() -> Result<(), Box<dyn s
             continue;
         }
         let case: ParityCase = serde_json::from_str(trimmed)?;
-        let actual = parse_shell_commands(&case.command, &case.cwd, case.home.as_deref());
+        let actual = parse_commands(&case.command, &case.cwd, &case.home, case.max_depth);
 
         assert_eq!(
             actual.commands.len(),
@@ -133,17 +119,8 @@ fn shell_words_matches_all_shared_library_parity_cases() -> Result<(), Box<dyn s
         }
 
         if let Some(expected_heredocs) = case.expect_heredocs {
-            let expected: Vec<ParsedHeredoc> = expected_heredocs
-                .into_iter()
-                .map(|h| ParsedHeredoc {
-                    delimiter: h.delimiter,
-                    strip_tabs: h.strip_tabs,
-                    quoted: h.quoted,
-                    body: h.body,
-                })
-                .collect();
             assert_eq!(
-                actual.heredocs, expected,
+                actual.heredocs, expected_heredocs,
                 "case `{}` heredocs mismatch",
                 case.id
             );
@@ -154,4 +131,29 @@ fn shell_words_matches_all_shared_library_parity_cases() -> Result<(), Box<dyn s
 
     assert_eq!(count, 26, "expected 26 parity cases in cases.jsonl");
     Ok(())
+}
+
+#[test]
+fn arithmetic_expansion_is_not_command_substitution() {
+    let parsed = parse_commands("echo $((1 + 2))", "/work", "/home/user", DEFAULT_MAX_DEPTH);
+    assert_eq!(parsed.commands.len(), 1);
+    assert_eq!(parsed.commands[0].words, vec!["echo", "$((1 + 2))"]);
+    assert_eq!(parsed.commands[0].depth, 0);
+}
+
+#[test]
+fn subst_inherits_cwd_at_point_of_call() {
+    let parsed = parse_commands(
+        "echo $(pwd); cd /tmp; echo $(pwd)",
+        "/work",
+        "/home/user",
+        DEFAULT_MAX_DEPTH,
+    );
+    let pwd_cwds: Vec<&str> = parsed
+        .commands
+        .iter()
+        .filter(|c| c.argv0() == "pwd")
+        .map(|c| c.cwd.as_str())
+        .collect();
+    assert_eq!(pwd_cwds, vec!["/work", "/tmp"]);
 }
