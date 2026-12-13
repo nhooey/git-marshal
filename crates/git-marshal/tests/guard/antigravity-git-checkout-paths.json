@@ -1,0 +1,6 @@
+{
+  "tool_name": "run_command",
+  "tool_input": {
+    "CommandLine": "git checkout HEAD -- tracked.txt"
+  }
+}

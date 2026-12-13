@@ -9,52 +9,77 @@ const WRAPPER_PREFIXES: &[&str] = &[
     "env", "command", "exec", "nohup", "time", "sudo", "builtin", "noglob",
 ];
 
-/// Write-guard enforcement mode from preferences.
+/// Write-guard enforcement mode from preferences (`off`, `remind`, `block`;
+/// `deny` is accepted as a legacy alias for `block`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum GuardMode {
     #[default]
-    Deny,
+    Block,
     Remind,
     Off,
 }
 
-/// Resolves `- Write guard: deny|remind|off` from preference file texts.
+/// Resolves `- Write guard: block|remind|off` (or legacy `deny`) from
+/// preference file texts.
 #[must_use]
 pub fn mode_from_preferences(texts: &[String]) -> GuardMode {
-    match preference_choice(texts, "write guard", &["deny", "remind", "off"], "deny") {
+    match preference_choice(
+        texts,
+        "write guard",
+        &["block", "deny", "remind", "off"],
+        "block",
+    ) {
         "remind" => GuardMode::Remind,
         "off" => GuardMode::Off,
-        _ => GuardMode::Deny,
+        _ => GuardMode::Block,
     }
 }
 
-/// Reason a shell command was blocked by the write guard.
+/// Parsed command line and optional working directory extracted from a Claude
+/// Code (`Bash` / `tool_input.command`) or Antigravity (`run_command` /
+/// `tool_input.CommandLine`) PreToolUse JSON payload.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum GuardViolation {
-    DirectTitleOrBody { command: String },
-    NonDefaultBaseRetarget { command: String, base: String },
+pub struct HookCommandInput {
+    pub command_line: String,
+    pub cwd: Option<String>,
 }
 
-/// Evaluates a Claude Code PreToolUse JSON payload and returns the hook's
-/// stdout JSON string when a violation is detected under `mode`, or `None` to
-/// allow silently.
+/// Extracts the shell command line from a Claude Code (`Bash`,
+/// `tool_input.command`) or Antigravity (`run_command`,
+/// `tool_input.CommandLine`) PreToolUse JSON payload.
+///
+/// Returns `None` for non-shell tools (when `tool_name` is present and neither
+/// `Bash` nor `run_command`) or malformed JSON.
 #[must_use]
-pub fn evaluate_hook_payload(
-    payload_json: &str,
-    mode: GuardMode,
-    default_branch: Option<&str>,
-) -> Option<String> {
-    if mode == GuardMode::Off {
+pub fn extract_hook_command(payload_json: &str) -> Option<HookCommandInput> {
+    let parsed: serde_json::Value = serde_json::from_str(payload_json).ok()?;
+    if let Some(tool_name) = parsed.get("tool_name").and_then(serde_json::Value::as_str)
+        && tool_name != "Bash"
+        && tool_name != "run_command"
+    {
         return None;
     }
 
-    let parsed: serde_json::Value = serde_json::from_str(payload_json).ok()?;
-    let command_line = parsed
-        .get("tool_input")
-        .and_then(|input| input.get("command"))
-        .and_then(serde_json::Value::as_str)?;
+    let tool_input = parsed.get("tool_input")?;
+    let command_line = tool_input
+        .get("command")
+        .or_else(|| tool_input.get("CommandLine"))
+        .and_then(serde_json::Value::as_str)?
+        .to_owned();
 
-    let reason = denial_message(command_line, default_branch)?;
+    let cwd = parsed
+        .get("cwd")
+        .or_else(|| tool_input.get("Cwd"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+
+    Some(HookCommandInput { command_line, cwd })
+}
+
+/// Formats a PreToolUse hook JSON envelope for `mode` and `reason`, or `None`
+/// when `mode` is [`GuardMode::Off`].
+#[must_use]
+pub fn format_hook_output(mode: GuardMode, reason: String) -> Option<String> {
     let output = match mode {
         GuardMode::Remind => HookEnvelope {
             hook_specific_output: HookOutput::Remind {
@@ -62,7 +87,7 @@ pub fn evaluate_hook_payload(
                 additional_context: reason,
             },
         },
-        GuardMode::Deny => HookEnvelope {
+        GuardMode::Block => HookEnvelope {
             hook_specific_output: HookOutput::Deny {
                 hook_event_name: "PreToolUse",
                 permission_decision: "deny",
@@ -73,6 +98,31 @@ pub fn evaluate_hook_payload(
     };
 
     serde_json::to_string(&output).ok()
+}
+
+/// Reason a shell command was blocked by the write guard.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GuardViolation {
+    DirectTitleOrBody { command: String },
+    NonDefaultBaseRetarget { command: String, base: String },
+}
+
+/// Evaluates a Claude Code or Antigravity PreToolUse JSON payload and returns
+/// the hook's stdout JSON string when a PR write-guard violation is detected
+/// under `mode`, or `None` to allow silently.
+#[must_use]
+pub fn evaluate_hook_payload(
+    payload_json: &str,
+    mode: GuardMode,
+    default_branch: Option<&str>,
+) -> Option<String> {
+    if mode == GuardMode::Off {
+        return None;
+    }
+
+    let input = extract_hook_command(payload_json)?;
+    let reason = denial_message(&input.command_line, default_branch)?;
+    format_hook_output(mode, reason)
 }
 
 /// Inspects a shell command line and returns a human-readable denial reason if
@@ -136,7 +186,7 @@ fn inspect_simple_command(
     }
 }
 
-fn strip_env_and_wrappers(words: &[String]) -> &[String] {
+pub(crate) fn strip_env_and_wrappers(words: &[String]) -> &[String] {
     match words.split_first() {
         Some((first, rest)) if is_env_assignment(first) => strip_env_and_wrappers(rest),
         Some((first, rest))
@@ -382,7 +432,7 @@ fn is_default_branch(branch: &str, default_branch: Option<&str>) -> bool {
 /// Pure shell command splitter that extracts simple command word vectors while
 /// respecting single quotes, double quotes, backslash escapes, `#` comments,
 /// heredocs, and command separators (`;`, `&&`, `||`, `|`, `&`, newlines, `(`, `)`).
-fn extract_simple_commands(input: &str) -> Vec<Vec<String>> {
+pub(crate) fn extract_simple_commands(input: &str) -> Vec<Vec<String>> {
     let mut commands: Vec<Vec<String>> = Vec::new();
     let mut current_cmd: Vec<String> = Vec::new();
     let mut current_word = String::new();
@@ -620,11 +670,22 @@ mod tests {
     }
 
     #[test]
-    fn formats_hook_json_for_deny_remind_and_off() {
-        let payload = r#"{"tool_input":{"command":"gh pr create --fill"}}"#;
-        let deny = evaluate_hook_payload(payload, GuardMode::Deny, Some("master"));
+    fn formats_hook_json_for_block_remind_and_off() {
+        let payload = r#"{"tool_name":"Bash","tool_input":{"command":"gh pr create --fill"}}"#;
+        let block = evaluate_hook_payload(payload, GuardMode::Block, Some("master"));
         assert!(
-            deny.as_deref()
+            block
+                .as_deref()
+                .is_some_and(|out| out.contains("\"permissionDecision\":\"deny\""))
+        );
+
+        let antigravity_payload =
+            r#"{"tool_name":"run_command","tool_input":{"CommandLine":"gh pr create --fill"}}"#;
+        let agy_block =
+            evaluate_hook_payload(antigravity_payload, GuardMode::Block, Some("master"));
+        assert!(
+            agy_block
+                .as_deref()
                 .is_some_and(|out| out.contains("\"permissionDecision\":\"deny\""))
         );
 
@@ -638,6 +699,23 @@ mod tests {
         assert_eq!(
             evaluate_hook_payload(payload, GuardMode::Off, Some("master")),
             None
+        );
+
+        assert_eq!(
+            mode_from_preferences(&["- Write guard: block\n".to_owned()]),
+            GuardMode::Block
+        );
+        assert_eq!(
+            mode_from_preferences(&["- Write guard: deny\n".to_owned()]),
+            GuardMode::Block
+        );
+        assert_eq!(
+            mode_from_preferences(&["- Write guard: remind\n".to_owned()]),
+            GuardMode::Remind
+        );
+        assert_eq!(
+            mode_from_preferences(&["- Write guard: off\n".to_owned()]),
+            GuardMode::Off
         );
     }
 }

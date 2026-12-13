@@ -23,9 +23,14 @@ use crate::activity::{
     extract_pull_request_comments, format_timeline_text, merge_and_filter_timeline,
 };
 use crate::body::edit::{EditBodyOutcome, edit_body_optimistic};
-use crate::body::guard::{GuardMode, evaluate_hook_payload, mode_from_preferences};
+use crate::body::guard::{GuardMode, mode_from_preferences};
 use crate::close::{CliCloseArchiveEdge, CloseOutcome, CloseRequest, execute_close};
 use crate::git::LocalRepo;
+use crate::guard::evaluate_guard_payload;
+use crate::guard::pre_push::{
+    LocalNoiseCommitReader, PrePushRefUpdate, evaluate_pre_push, parse_pre_push_stdin,
+};
+use crate::guard::restore::GitStatusChecker;
 use crate::merge::executor::{check_merge_auth_preflight, post_merge_sync_checkout};
 use crate::merge::journal::TrainJournal;
 use crate::merge::plan::conflicts::build_conflict_work_file;
@@ -396,6 +401,27 @@ enum Command {
         #[arg(long)]
         allow_fixup: bool,
     },
+
+    /// Check pushed commits for `fixup!`/`squash!`/`amend!` noise commits (git `pre-push` hook).
+    PrePush {
+        /// Optional remote name passed by git's `pre-push` hook.
+        remote: Option<String>,
+
+        /// Optional remote URL passed by git's `pre-push` hook.
+        url: Option<String>,
+
+        /// Treat the pushed branch as having an open pull request (blocks on noise commits).
+        #[arg(long)]
+        has_open_pr: bool,
+
+        /// Explicit commit range `<a>..<b>` instead of reading git `pre-push` ref lines from stdin.
+        #[arg(long)]
+        range: Option<String>,
+
+        /// Target branch name used with `--range` to decide `remind` vs `block`.
+        #[arg(long)]
+        branch: Option<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -664,7 +690,8 @@ enum TrailersArg {
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum GuardModeArg {
-    Deny,
+    #[value(alias = "deny")]
+    Block,
     Remind,
     Off,
 }
@@ -862,6 +889,13 @@ pub fn run() -> i32 {
             strict,
             allow_fixup,
         } => run_check_commits(range.as_deref(), conventional, strict, allow_fixup),
+        Command::PrePush {
+            remote: _,
+            url: _,
+            has_open_pr,
+            range,
+            branch,
+        } => run_pre_push(has_open_pr, range.as_deref(), branch.as_deref()),
     }
 }
 
@@ -1726,13 +1760,14 @@ fn run_guard(explicit_mode: Option<GuardModeArg>) -> i32 {
         .ok()
         .and_then(|val| {
             val.get("cwd")
+                .or_else(|| val.get("tool_input").and_then(|input| input.get("Cwd")))
                 .and_then(serde_json::Value::as_str)
                 .map(PathBuf::from)
         })
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
 
     let mode = match explicit_mode {
-        Some(GuardModeArg::Deny) => GuardMode::Deny,
+        Some(GuardModeArg::Block) => GuardMode::Block,
         Some(GuardModeArg::Remind) => GuardMode::Remind,
         Some(GuardModeArg::Off) => GuardMode::Off,
         None => {
@@ -1748,10 +1783,82 @@ fn run_guard(explicit_mode: Option<GuardModeArg>) -> i32 {
         .ok()
         .and_then(|repo| repo.default_branch().ok());
 
-    if let Some(output) = evaluate_hook_payload(&payload, mode, default_branch.as_deref()) {
+    if let Some(output) = evaluate_guard_payload(
+        &payload,
+        mode,
+        &cwd_from_payload,
+        default_branch.as_deref(),
+        &GitStatusChecker,
+        &LocalNoiseCommitReader,
+    ) {
         println!("{output}");
     }
     0
+}
+
+fn run_pre_push(has_open_pr_flag: bool, range_arg: Option<&str>, branch_arg: Option<&str>) -> i32 {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let local = match LocalRepo::discover(&cwd) {
+        Ok(repo) => repo,
+        Err(err) => {
+            eprintln!("{err}");
+            return 2;
+        }
+    };
+    let repo_dir = local
+        .workdir()
+        .map_or_else(|| cwd.clone(), Path::to_path_buf);
+    let default_branch = local.default_branch().ok();
+    let current_branch = local.current_branch().unwrap_or_else(|_| "HEAD".to_owned());
+    let default_range_base = default_branch
+        .as_deref()
+        .and_then(|base| local.resolve_default_range_base(base, &current_branch).ok())
+        .or_else(|| default_branch.clone())
+        .unwrap_or_else(|| "HEAD~1".to_owned());
+
+    let has_open_pr = has_open_pr_flag
+        || std::env::var("GIT_MARSHAL_HAS_OPEN_PR")
+            .ok()
+            .is_some_and(|val| matches!(val.trim(), "1" | "true" | "yes" | "on"));
+
+    let updates = if let Some(raw_range) = range_arg {
+        let Some((base, head)) = raw_range.split_once("..") else {
+            eprintln!("--range takes <a>..<b>, not {raw_range}");
+            return 2;
+        };
+        if base.is_empty() || head.is_empty() {
+            eprintln!("--range takes <a>..<b>, not {raw_range}");
+            return 2;
+        }
+        let target_branch = branch_arg.unwrap_or(&current_branch);
+        vec![PrePushRefUpdate {
+            local_ref: format!("refs/heads/{target_branch}"),
+            local_oid: head.to_owned(),
+            remote_ref: format!("refs/heads/{target_branch}"),
+            remote_oid: base.to_owned(),
+        }]
+    } else {
+        let mut stdin_text = String::new();
+        if std::io::stdin().read_to_string(&mut stdin_text).is_err() {
+            return 0;
+        }
+        parse_pre_push_stdin(&stdin_text)
+    };
+
+    let outcome = evaluate_pre_push(
+        &repo_dir,
+        &updates,
+        default_branch.as_deref(),
+        &default_range_base,
+        has_open_pr,
+        &LocalNoiseCommitReader,
+    );
+
+    for message in &outcome.messages {
+        eprintln!("{message}");
+    }
+
+    if outcome.should_block { 1 } else { 0 }
 }
 
 fn run_auth_exec(
