@@ -284,11 +284,11 @@ enum Command {
         #[arg(long, default_value_t = 30)]
         interval: u64,
 
-        /// Maximum number of polls before exiting with code 124 (defaults to 60 unless --timeout is set).
+        /// Maximum number of polls before exiting with code 124 (unbounded unless specified).
         #[arg(long)]
         max_polls: Option<usize>,
 
-        /// Maximum seconds to wait before exiting with code 124 (pass 0 for an unbounded wait).
+        /// Maximum seconds to wait before exiting with code 124 (unbounded by default; 0 also disables the limit).
         #[arg(long)]
         timeout: Option<u64>,
 
@@ -1325,17 +1325,15 @@ fn run_status(
     0
 }
 
-const DEFAULT_WATCH_MAX_POLLS: usize = 60;
-
 fn resolve_watch_limits(
     max_polls: Option<usize>,
     timeout: Option<u64>,
 ) -> (Option<usize>, Option<u64>) {
-    match timeout {
-        None => (max_polls.or(Some(DEFAULT_WATCH_MAX_POLLS)), None),
-        Some(0) => (max_polls, None),
-        Some(secs) => (max_polls, Some(secs)),
-    }
+    let effective_timeout = match timeout {
+        None | Some(0) => None,
+        Some(secs) => Some(secs),
+    };
+    (max_polls, effective_timeout)
 }
 
 fn rust_backtrace_enabled_from_value(raw: Option<&str>) -> bool {
@@ -2353,7 +2351,7 @@ mod tests {
 
     #[test]
     fn watch_limits_and_backtrace_env_resolution() {
-        assert_eq!(resolve_watch_limits(None, None), (Some(60), None));
+        assert_eq!(resolve_watch_limits(None, None), (None, None));
         assert_eq!(resolve_watch_limits(Some(10), None), (Some(10), None));
         assert_eq!(resolve_watch_limits(None, Some(0)), (None, None));
         assert_eq!(resolve_watch_limits(Some(5), Some(0)), (Some(5), None));

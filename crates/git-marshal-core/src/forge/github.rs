@@ -173,10 +173,20 @@ impl GitHubForge {
         V: Serialize,
         D: for<'de> Deserialize<'de>,
     {
-        let response: GraphQlResponse<D> = self
-            .runtime
-            .block_on(self.client.graphql(body))
-            .map_err(map_octocrab_error)?;
+        // All GraphQL calls on `GitHubForge` are read-only queries. Between
+        // long-interval polls (such as `git-marshal watch`'s 30s interval),
+        // GitHub's edge can close an idle keep-alive connection before
+        // hyper-util's default 90s pool timeout evicts it, causing hyper to
+        // fail immediately with `SendRequest` while discarding the dead socket.
+        // Retrying once transparently opens a fresh connection without noise.
+        let response: GraphQlResponse<D> = match self.runtime.block_on(self.client.graphql(body)) {
+            Ok(resp) => resp,
+            Err(err) if is_stale_connection_error(&err) => self
+                .runtime
+                .block_on(self.client.graphql(body))
+                .map_err(map_octocrab_error)?,
+            Err(err) => return Err(map_octocrab_error(err)),
+        };
 
         if let Some(errors) = response.errors
             && !errors.is_empty()
@@ -327,6 +337,25 @@ impl Forge for GitHubForge {
             created_at,
         })
     }
+}
+
+fn is_stale_connection_error(err: &octocrab::Error) -> bool {
+    if let octocrab::Error::Service { source, .. } = err {
+        return is_stale_connection_message(&source.to_string());
+    }
+    if let octocrab::Error::Hyper { source, .. } = err {
+        return is_stale_connection_message(&source.to_string());
+    }
+    false
+}
+
+fn is_stale_connection_message(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("sendrequest")
+        || lower.contains("connection closed")
+        || lower.contains("connection reset")
+        || lower.contains("broken pipe")
+        || lower.contains("unexpected eof")
 }
 
 fn map_octocrab_error(err: octocrab::Error) -> ForgeError {
@@ -534,5 +563,20 @@ mod tests {
             .map_err(|err| err.to_string())?;
         drop(forge);
         Ok(())
+    }
+
+    #[test]
+    fn classifies_stale_pooled_connection_messages() {
+        assert!(is_stale_connection_message("client error (SendRequest)"));
+        assert!(is_stale_connection_message(
+            "connection closed before message completed"
+        ));
+        assert!(is_stale_connection_message("connection reset by peer"));
+        assert!(is_stale_connection_message("broken pipe"));
+        assert!(is_stale_connection_message("unexpected EOF"));
+
+        assert!(!is_stale_connection_message("HTTP 401: Bad credentials"));
+        assert!(!is_stale_connection_message("HTTP 502: Bad Gateway"));
+        assert!(!is_stale_connection_message("API rate limit exceeded"));
     }
 }
