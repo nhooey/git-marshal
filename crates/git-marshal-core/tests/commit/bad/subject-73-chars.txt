@@ -1,0 +1,3 @@
+Add commit-message linter whose subject line is seventy-three chars long!
+
+Body text is clean and unwrapped.

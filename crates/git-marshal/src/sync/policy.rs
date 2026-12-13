@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use comrak::nodes::{AstNode, NodeValue};
 use comrak::{Arena, Options, parse_document};
-use git_marshal_core::commit::{Trailer, detect_hard_wrapped_lines};
+use git_marshal_core::commit::{CommitLintPolicy, CommitViolation, Trailer, lint_commit_message};
 
 use crate::sync::fold::plain_text;
 
@@ -290,14 +290,34 @@ pub fn range_problems_with_options(
 }
 
 /// Checks every commit in `commits` for mid-sentence hard-wrapped prose lines
-/// in its commit body, returning one report per offending commit.
+/// in its commit body using [`CommitLintPolicy::skill`], returning one report
+/// per offending commit.
 #[must_use]
 pub fn hard_wrap_problems(commits: &[RangeCommit]) -> Vec<String> {
+    let policy = CommitLintPolicy::skill();
     commits
         .iter()
         .filter_map(|commit| {
             let body = commit.body.as_deref()?;
-            let violations = detect_hard_wrapped_lines(body);
+            let message = format!("{}\n\n{body}", commit.subject);
+            let violations: Vec<_> = lint_commit_message(&message, &policy)
+                .into_iter()
+                .filter_map(|violation| match violation {
+                    CommitViolation::HardWrappedBody(v) => Some(v),
+                    CommitViolation::EmptySubject
+                    | CommitViolation::SubjectTooLong { .. }
+                    | CommitViolation::SubjectTrailingPeriod
+                    | CommitViolation::FixupOrSquashPrefix { .. }
+                    | CommitViolation::MissingBlankSeparator
+                    | CommitViolation::BodyLineTooLong { .. }
+                    | CommitViolation::InvalidConventionalSubject
+                    | CommitViolation::LowercaseSubject
+                    | CommitViolation::BareCodeToken { .. }
+                    | CommitViolation::NarrationFiller { .. }
+                    | CommitViolation::DisallowedMultiCommitReason { .. }
+                    | CommitViolation::DuplicateMultiCommitTrailer => None,
+                })
+                .collect();
             if violations.is_empty() {
                 return None;
             }

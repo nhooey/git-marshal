@@ -214,7 +214,7 @@ pub fn build_stack<E: StackWorktreeEdge>(
         })?;
     }
 
-    let lint_policy = CommitLintPolicy::default();
+    let lint_policy = CommitLintPolicy::skill();
 
     enum FoldBreak {
         Error(StackBuildError),

@@ -1,0 +1,4 @@
+feat(cli): add commit-msg and check-commits subcommands
+
+Validate commit messages locally in hooks and across ranges using `CommitLintPolicy::skill()` so PR sync and merge gates enforce one shared rule set.
+Pass `--range` to lint an explicit revision range.

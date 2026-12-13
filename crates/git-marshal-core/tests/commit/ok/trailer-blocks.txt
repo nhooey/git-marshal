@@ -1,0 +1,8 @@
+Split pure linter core from CLI hook wiring
+
+Keep parsing and formatting deterministic in `crates/git-marshal-core/src/commit.rs` before adding CLI subcommands.
+
+Multi-commit: refactor-split
+Signed-off-by: Alice Example <alice@example.com>
+Co-authored-by: Bob Example <bob@example.com>
+Assisted-by: antigravity:gemini-3-pro

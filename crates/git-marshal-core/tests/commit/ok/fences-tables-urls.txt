@@ -1,0 +1,15 @@
+Document fenced blocks, tables, and bare URLs in commit body
+
+Reference specification:
+
+https://example.com/specs/commit-message-policy/v1/unwrapped-prose
+
+| Mode | Behavior | Exit code |
+| --- | --- | --- |
+| block | Rejects policy violations | 1 |
+| remind | Prints actionable hints | 0 |
+
+```rust
+let policy = CommitLintPolicy::skill()
+    .with_reminders(true);
+```
