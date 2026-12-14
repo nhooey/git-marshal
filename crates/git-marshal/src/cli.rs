@@ -285,6 +285,10 @@ enum Command {
         #[arg(long = "pr", required = true)]
         prs: Vec<String>,
 
+        /// Optional human-readable label (ignored; shown in process/task listings).
+        #[arg(long, value_name = "TEXT")]
+        comment: Option<String>,
+
         /// Suppress non-terminal initial baseline events (used when re-arming a monitor).
         #[arg(long)]
         quiet_initial: bool,
@@ -777,6 +781,7 @@ pub fn run() -> i32 {
         Command::Watch {
             repo,
             prs,
+            comment: _,
             quiet_initial,
             exit_on_event,
             interval,
@@ -2623,6 +2628,7 @@ mod tests {
             Some(Command::Watch {
                 repo: None,
                 ref prs,
+                comment: None,
                 quiet_initial: false,
                 exit_on_event: false,
                 interval: 30,
@@ -2658,6 +2664,7 @@ mod tests {
             Some(Command::Watch {
                 repo: Some(ref repo),
                 ref prs,
+                comment: None,
                 quiet_initial: true,
                 exit_on_event: true,
                 interval: 15,
@@ -2671,6 +2678,73 @@ mod tests {
                     "https://github.com/octocat/gamma/pull/56".to_owned(),
                 ]
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn watch_cli_accepts_comment_flag_without_changing_watch_options() -> Result<(), clap::Error> {
+        let with_comment = Cli::try_parse_from([
+            "git-marshal",
+            "watch",
+            "--pr",
+            "owner/repo#1",
+            "--comment",
+            "Actual PR title",
+            "--quiet-initial",
+            "--exit-on-event",
+        ])?;
+        let without_comment = Cli::try_parse_from([
+            "git-marshal",
+            "watch",
+            "--pr",
+            "owner/repo#1",
+            "--quiet-initial",
+            "--exit-on-event",
+        ])?;
+
+        assert!(matches!(
+            with_comment.command,
+            Some(Command::Watch {
+                repo: None,
+                ref prs,
+                comment: Some(ref comment),
+                quiet_initial: true,
+                exit_on_event: true,
+                interval: 30,
+                max_polls: None,
+                timeout: None,
+                verbose: false,
+            }) if prs == &vec!["owner/repo#1".to_owned()] && comment == "Actual PR title"
+        ));
+
+        let watch_options = |command| match command {
+            Some(Command::Watch {
+                repo,
+                prs,
+                comment: _,
+                quiet_initial,
+                exit_on_event,
+                interval,
+                max_polls,
+                timeout,
+                verbose,
+            }) => Some((
+                repo,
+                prs,
+                quiet_initial,
+                exit_on_event,
+                interval,
+                max_polls,
+                timeout,
+                verbose,
+            )),
+            _ => None,
+        };
+
+        assert_eq!(
+            watch_options(with_comment.command),
+            watch_options(without_comment.command)
+        );
         Ok(())
     }
 
