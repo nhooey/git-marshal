@@ -74,6 +74,7 @@
             extraFilesets = [
               (lib.fileset.fileFilter (file: file.hasExt "yaml") ./crates)
               ./crates/git-marshal-core/tests/commit
+              ./crates/git-marshal-core/tests/shell_words
               ./crates/git-marshal/tests/branch_name
               ./crates/git-marshal/tests/fixtures
               ./crates/git-marshal/tests/guard
