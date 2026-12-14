@@ -1,4 +1,5 @@
 add commit message linter without conventional prefix
 
-This commit updates crates/git-marshal/src/cli.rs with --range and detect_hard_wrapped_lines and commitMsg.
+This commit updates crates/git-marshal/src/cli.rs with --range and
+detect_hard_wrapped_lines and commitMsg.
 As requested, we added the check.

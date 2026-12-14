@@ -1,0 +1,8 @@
+Wrap commit body paragraphs and lists at 72 columns
+
+Validate subject length, separator lines, and body line width so git
+log stays readable in narrow terminals while PR bodies unwrap cleanly.
+
+- Join continuation lines indented under a list item onto the same
+  item line when rendering a pull request body.
+- Keep separate list items distinct.

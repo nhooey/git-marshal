@@ -1,4 +1,0 @@
-Add commit-message linter
-
-- Reject hard-wrapped bullet continuations that break
-  mid-sentence across two lines.

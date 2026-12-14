@@ -71,7 +71,6 @@ pub struct CommitLintPolicy {
     pub max_subject_chars: usize,
     pub max_body_line_chars: Option<usize>,
     pub allow_trailing_period: bool,
-    pub check_hard_wrap: bool,
     pub conventional_commits: bool,
     pub check_reminders: bool,
     pub fixup_severity: ViolationSeverity,
@@ -84,7 +83,6 @@ impl Default for CommitLintPolicy {
             max_subject_chars: 72,
             max_body_line_chars: Some(72),
             allow_trailing_period: false,
-            check_hard_wrap: false,
             conventional_commits: false,
             check_reminders: false,
             fixup_severity: ViolationSeverity::Block,
@@ -98,25 +96,15 @@ impl Default for CommitLintPolicy {
 
 impl CommitLintPolicy {
     /// Unified commit-message policy shared by merge gates, `stack build`,
-    /// `sync`, `commit-msg`, and `check-commits`.
+    /// `commit-msg`, and `check-commits`.
     ///
-    /// Leaves body line length unbounded (`max_body_line_chars: None`) and
-    /// enables mechanical hard-wrap detection via [`detect_hard_wrapped_lines`].
+    /// Enforces 72-character limits on the subject and body prose lines,
+    /// exempting fenced code blocks, Markdown tables, lines with a single
+    /// unbreakable token exceeding 72 characters, git trailers, and HTML
+    /// comment markers.
     #[must_use]
     pub fn skill() -> Self {
-        Self {
-            max_subject_chars: 72,
-            max_body_line_chars: None,
-            allow_trailing_period: false,
-            check_hard_wrap: true,
-            conventional_commits: false,
-            check_reminders: false,
-            fixup_severity: ViolationSeverity::Block,
-            allowed_multi_commit_reasons: ["refactor-split", "vendored-import", "run-snapshot"]
-                .into_iter()
-                .map(str::to_owned)
-                .collect(),
-        }
+        Self::default()
     }
 
     /// Returns a copy of this policy with Conventional Commits enforcement
@@ -168,7 +156,6 @@ pub enum CommitViolation {
         actual: usize,
         max: usize,
     },
-    HardWrappedBody(HardWrapViolation),
     InvalidConventionalSubject,
     LowercaseSubject,
     BareCodeToken {
@@ -193,7 +180,6 @@ impl CommitViolation {
             | Self::SubjectTrailingPeriod
             | Self::MissingBlankSeparator
             | Self::BodyLineTooLong { .. }
-            | Self::HardWrappedBody(_)
             | Self::InvalidConventionalSubject
             | Self::DisallowedMultiCommitReason { .. }
             | Self::DuplicateMultiCommitTrailer => ViolationSeverity::Block,
@@ -239,10 +225,6 @@ impl CommitViolation {
             }
             Self::BodyLineTooLong { line, actual, max } => format!(
                 "body line {line} is {actual} chars (max {max}); line exceeds the configured body column limit. Shorten or split the line to {max} characters or fewer."
-            ),
-            Self::HardWrappedBody(violation) => format!(
-                "hard-wrapped body prose at body line {} -> {}; manual mid-sentence line breaks render poorly in GitHub PR bodies. Unwrap paragraphs onto a single line each or write one sentence per line.",
-                violation.line, violation.next_line
             ),
             Self::InvalidConventionalSubject => {
                 "subject does not match Conventional Commits format; `Conventional commits: on` is enabled for this repository. Prefix the subject with `type(scope)!: description` (for example `feat(cli): add check-commits`).".to_owned()
@@ -386,18 +368,6 @@ pub fn lint_commit_message(raw: &str, policy: &CommitLintPolicy) -> Vec<CommitVi
     let separator_violation =
         (!parsed.has_blank_separator).then_some(CommitViolation::MissingBlankSeparator);
     let body_line_violations = lint_body_lines(raw, policy);
-    let hard_wrap_violations = if policy.check_hard_wrap {
-        parsed
-            .body
-            .as_deref()
-            .map(detect_hard_wrapped_lines)
-            .unwrap_or_default()
-            .into_iter()
-            .map(CommitViolation::HardWrappedBody)
-            .collect()
-    } else {
-        Vec::new()
-    };
     let reminder_violations = if policy.check_reminders {
         parsed
             .body
@@ -413,7 +383,6 @@ pub fn lint_commit_message(raw: &str, policy: &CommitLintPolicy) -> Vec<CommitVi
         .into_iter()
         .chain(separator_violation)
         .chain(body_line_violations)
-        .chain(hard_wrap_violations)
         .chain(reminder_violations)
         .chain(trailer_violations)
         .collect()
@@ -603,20 +572,35 @@ fn lint_body_lines(raw: &str, policy: &CommitLintPolicy) -> Vec<CommitViolation>
         return Vec::new();
     }
 
-    // Walk lines after the subject + separator while tracking fenced code blocks
-    // and skipping table rows and bare URLs, which cannot be wrapped cleanly.
+    // Identify trailing trailer block indices so all git trailers at the end
+    // of the commit message are exempt from the column limit.
+    let trimmed_body = trim_trailing_blank_lines(&lines[2..]);
+    let (content_slice, _) = split_trailing_trailers(trimmed_body);
+    let trailer_start_idx = 2 + content_slice.len();
+
+    // Walk lines after the subject + separator while tracking fenced code
+    // blocks (` ``` ` / `~~~`) and exempting tables, comment markers, trailers,
+    // and lines whose single unbreakable token exceeds `max` characters.
     lines
         .iter()
         .enumerate()
         .skip(2)
-        .scan(false, |in_fence, (idx, &line)| {
+        .scan(None::<(char, usize)>, |fence, (idx, &line)| {
             let trimmed = line.trim_start();
-            let is_fence = trimmed.starts_with("```") || trimmed.starts_with("~~~");
-            if is_fence {
-                *in_fence = !*in_fence;
+            if let Some((open_ch, open_len)) = *fence {
+                if is_closing_fence(trimmed, open_ch, open_len) {
+                    *fence = None;
+                }
                 return Some(None);
             }
-            if *in_fence || is_unwrappable_body_line(trimmed) {
+            if let Some(opened) = opening_fence(trimmed) {
+                *fence = Some(opened);
+                return Some(None);
+            }
+            if trimmed.is_empty()
+                || idx >= trailer_start_idx
+                || is_exempt_body_line(line, trimmed, max)
+            {
                 return Some(None);
             }
             let actual = line.chars().count();
@@ -631,11 +615,124 @@ fn lint_body_lines(raw: &str, policy: &CommitLintPolicy) -> Vec<CommitViolation>
         .collect()
 }
 
-fn is_unwrappable_body_line(trimmed: &str) -> bool {
+fn is_exempt_body_line(line: &str, trimmed: &str, max: usize) -> bool {
     trimmed.starts_with('|')
-        || trimmed.starts_with("http://")
-        || trimmed.starts_with("https://")
-        || parse_trailer_line(trimmed).is_some()
+        || is_comment_marker_line(trimmed)
+        || parse_trailer_line(trimmed).is_some_and(|trailer| trailer.key.contains('-'))
+        || has_unbreakable_long_token(line, max)
+}
+
+/// Returns `true` when `line` cannot be wrapped to `max` chars without breaking
+/// a single unbreakable token (URL, Nix store path, long inline code span,
+/// etc.), either because the line has at most one unbreakable token after
+/// stripping blockquote/list prefixes or because a single unbreakable token
+/// exceeds `max` characters on its own.
+fn has_unbreakable_long_token(line: &str, max: usize) -> bool {
+    let content = strip_structural_prefix(line);
+    if content.is_empty() {
+        return false;
+    }
+
+    let tokens = unbreakable_tokens(content);
+    tokens.len() <= 1 || tokens.iter().any(|token| token.chars().count() > max)
+}
+
+/// Strips leading indentation, blockquote markers (`> `), and list item
+/// markers (`- `, `* `, `+ `, `1. `, `1) `) to reach the line's prose content.
+fn strip_structural_prefix(mut text: &str) -> &str {
+    loop {
+        text = text.trim_start();
+        if let Some(after_quote) = text.strip_prefix('>') {
+            text = after_quote;
+            continue;
+        }
+        if let Some(after_list) = strip_list_marker(text) {
+            text = after_list;
+            continue;
+        }
+        break;
+    }
+    text.trim_end()
+}
+
+fn strip_list_marker(trimmed: &str) -> Option<&str> {
+    let mut chars = trimmed.chars();
+    match chars.next() {
+        Some('-' | '*' | '+') => {
+            let next = chars.next()?;
+            matches!(next, ' ' | '\t').then(|| &trimmed[1 + next.len_utf8()..])
+        }
+        Some(ch) if ch.is_ascii_digit() => {
+            let digits = trimmed.chars().take_while(char::is_ascii_digit).count();
+            if digits == 0 || digits > 9 {
+                return None;
+            }
+            let after_digits = &trimmed[digits..];
+            let mut rest = after_digits.chars();
+            let punct = rest.next()?;
+            let space = rest.next()?;
+            (matches!(punct, '.' | ')') && matches!(space, ' ' | '\t'))
+                .then(|| &after_digits[punct.len_utf8() + space.len_utf8()..])
+        }
+        _ => None,
+    }
+}
+
+/// Splits `content` into unbreakable tokens, treating balanced inline code
+/// spans (`` `...` ``) together with immediately adjacent non-whitespace
+/// characters as a single unbreakable token.
+fn unbreakable_tokens(content: &str) -> Vec<&str> {
+    let bytes = content.as_bytes();
+    let len = bytes.len();
+    let mut tokens = Vec::new();
+    let mut idx = 0usize;
+
+    while idx < len {
+        while idx < len && bytes[idx].is_ascii_whitespace() {
+            idx += 1;
+        }
+        if idx >= len {
+            break;
+        }
+
+        let start = idx;
+        while idx < len && !bytes[idx].is_ascii_whitespace() {
+            if bytes[idx] == b'`' {
+                let tick_start = idx;
+                while idx < len && bytes[idx] == b'`' {
+                    idx += 1;
+                }
+                let tick_count = idx - tick_start;
+                if let Some(close_end) = find_closing_backticks(bytes, idx, tick_count) {
+                    idx = close_end;
+                }
+            } else {
+                idx += 1;
+            }
+        }
+        tokens.push(&content[start..idx]);
+    }
+
+    tokens
+}
+
+fn find_closing_backticks(bytes: &[u8], from: usize, count: usize) -> Option<usize> {
+    let len = bytes.len();
+    let mut idx = from;
+    while idx < len {
+        if bytes[idx] == b'`' {
+            let run_start = idx;
+            while idx < len && bytes[idx] == b'`' {
+                idx += 1;
+            }
+            if idx - run_start == count {
+                return Some(idx);
+            }
+        } else {
+            idx += 1;
+        }
+    }
+    None
 }
 
 fn lint_trailers(trailers: &[Trailer], policy: &CommitLintPolicy) -> Vec<CommitViolation> {
@@ -725,118 +822,7 @@ pub(crate) fn parse_trailer_line(line: &str) -> Option<Trailer> {
     })
 }
 
-/// A single mid-sentence hard line-wrap detected in a commit body.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HardWrapViolation {
-    /// 1-based line number within the body of the line that ended mid-sentence.
-    pub line: usize,
-    /// 1-based line number within the body of the continuation line.
-    pub next_line: usize,
-    /// Trimmed text of the line that ended mid-sentence.
-    pub text: String,
-    /// Trimmed text of the continuation line.
-    pub next_text: String,
-}
-
-/// Detects mid-sentence hard line-wraps inside prose paragraphs and list-item
-/// continuations of a commit body.
-///
-/// Ignores fenced code blocks (` ``` ` / `~~~`), indented code blocks (4+
-/// spaces outside a list), Markdown tables (`|`), headings (`#`), blockquotes
-/// (`>`), thematic breaks, blank lines, and trailing git trailers (`Key:
-/// value`).
-#[must_use]
-pub fn detect_hard_wrapped_lines(body: &str) -> Vec<HardWrapViolation> {
-    #[derive(Default)]
-    struct ScanState<'a> {
-        fence: Option<(char, usize)>,
-        in_list: bool,
-        prev_prose: Option<(usize, &'a str)>,
-        violations: Vec<HardWrapViolation>,
-    }
-
-    let normalized = body.replace("\r\n", "\n");
-    let raw_lines: Vec<&str> = normalized.lines().collect();
-    let trimmed_lines = trim_trailing_blank_lines(&raw_lines);
-    let (content_lines, _) = split_trailing_trailers(trimmed_lines);
-    let content_text = content_lines.join("\n");
-    let non_prose_lines = gfm::non_prose_line_numbers(&content_text);
-
-    let final_state =
-        content_lines
-            .iter()
-            .enumerate()
-            .fold(ScanState::default(), |mut state, (idx, &line)| {
-                let line_no = idx + 1;
-                let trimmed = line.trim_start();
-
-                if let Some((open_ch, open_len)) = state.fence {
-                    if is_closing_fence(trimmed, open_ch, open_len) {
-                        state.fence = None;
-                    }
-                    state.prev_prose = None;
-                    return state;
-                }
-
-                if let Some(fence) = opening_fence(trimmed) {
-                    state.fence = Some(fence);
-                    state.in_list = false;
-                    state.prev_prose = None;
-                    return state;
-                }
-
-                if trimmed.is_empty() {
-                    state.in_list = false;
-                    state.prev_prose = None;
-                    return state;
-                }
-
-                if non_prose_lines.contains(&line_no) {
-                    state.in_list = false;
-                    state.prev_prose = None;
-                    return state;
-                }
-
-                if !state.in_list && leading_indent(line) >= 4 {
-                    state.prev_prose = None;
-                    return state;
-                }
-
-                if is_heading(trimmed)
-                    || trimmed.starts_with('|')
-                    || trimmed.starts_with('>')
-                    || is_thematic_break(trimmed)
-                {
-                    state.in_list = false;
-                    state.prev_prose = None;
-                    return state;
-                }
-
-                if is_list_marker(trimmed) {
-                    state.in_list = true;
-                    state.prev_prose = Some((line_no, line));
-                    return state;
-                }
-
-                if let Some((prev_no, prev_line)) = state.prev_prose
-                    && !ends_sentence(prev_line)
-                {
-                    state.violations.push(HardWrapViolation {
-                        line: prev_no,
-                        next_line: line_no,
-                        text: prev_line.trim().to_owned(),
-                        next_text: line.trim().to_owned(),
-                    });
-                }
-
-                state.prev_prose = Some((line_no, line));
-                state
-            });
-
-    final_state.violations
-}
-
-fn opening_fence(trimmed: &str) -> Option<(char, usize)> {
+pub(crate) fn opening_fence(trimmed: &str) -> Option<(char, usize)> {
     let first = trimmed.chars().next()?;
     if first != '`' && first != '~' {
         return None;
@@ -851,19 +837,12 @@ fn opening_fence(trimmed: &str) -> Option<(char, usize)> {
     Some((first, count))
 }
 
-fn is_closing_fence(trimmed: &str, open_ch: char, open_len: usize) -> bool {
+pub(crate) fn is_closing_fence(trimmed: &str, open_ch: char, open_len: usize) -> bool {
     let count = trimmed.chars().take_while(|&ch| ch == open_ch).count();
     count >= open_len && trimmed[count..].trim().is_empty()
 }
 
-fn leading_indent(line: &str) -> usize {
-    line.chars()
-        .take_while(|&ch| ch == ' ' || ch == '\t')
-        .map(|ch| if ch == '\t' { 4 } else { 1 })
-        .sum()
-}
-
-fn is_heading(trimmed: &str) -> bool {
+pub(crate) fn is_heading(trimmed: &str) -> bool {
     let hashes = trimmed.chars().take_while(|&ch| ch == '#').count();
     if hashes == 0 || hashes > 6 {
         return false;
@@ -871,7 +850,7 @@ fn is_heading(trimmed: &str) -> bool {
     matches!(trimmed[hashes..].chars().next(), None | Some(' ' | '\t'))
 }
 
-fn is_thematic_break(trimmed: &str) -> bool {
+pub(crate) fn is_thematic_break(trimmed: &str) -> bool {
     let Some(first) = trimmed.chars().next() else {
         return false;
     };
@@ -889,27 +868,12 @@ fn is_thematic_break(trimmed: &str) -> bool {
     count >= 3
 }
 
-fn is_list_marker(trimmed: &str) -> bool {
-    let mut chars = trimmed.chars();
-    match chars.next() {
-        Some('-' | '*' | '+') => matches!(chars.next(), Some(' ' | '\t')),
-        Some(ch) if ch.is_ascii_digit() => {
-            let digits = trimmed.chars().take_while(char::is_ascii_digit).count();
-            if digits == 0 || digits > 9 {
-                return false;
-            }
-            let mut rest = trimmed[digits..].chars();
-            matches!(rest.next(), Some('.' | ')')) && matches!(rest.next(), Some(' ' | '\t'))
-        }
-        _ => false,
-    }
+pub(crate) fn is_list_marker(trimmed: &str) -> bool {
+    strip_list_marker(trimmed).is_some()
 }
 
-fn ends_sentence(line: &str) -> bool {
-    let core = line.trim_end().trim_end_matches([')', ']', '"', '\'', '`']);
-    core.chars()
-        .last()
-        .is_some_and(|ch| matches!(ch, '.' | '!' | '?' | ':' | ';'))
+pub(crate) fn is_comment_marker_line(trimmed: &str) -> bool {
+    trimmed.starts_with("[//]: #") || (trimmed.starts_with("<!--") && trimmed.ends_with("-->"))
 }
 
 #[cfg(test)]
@@ -954,14 +918,18 @@ Co-authored-by: Alice <alice@example.com>
     }
 
     #[test]
-    fn accepts_clean_commit_message() {
+    fn accepts_clean_wrapped_commit_message() {
         let raw = "\
 Add stack DAG topological ordering
 
 Sort layers deterministically with a BTreeSet so rebuild output never
 depends on hash seed order.
+
+- First wrapped bullet item that stays under
+  seventy-two characters on each line.
+- Second bullet item.
 ";
-        let violations = lint_commit_message(raw, &CommitLintPolicy::default());
+        let violations = lint_commit_message(raw, &CommitLintPolicy::skill());
         assert_eq!(violations, Vec::new());
     }
 
@@ -969,7 +937,7 @@ depends on hash seed order.
     fn reports_subject_length_period_and_missing_separator() {
         let long_subject = format!("{}.", "a".repeat(75));
         let raw = format!("{long_subject}\nBody without blank line");
-        let violations = lint_commit_message(&raw, &CommitLintPolicy::default());
+        let violations = lint_commit_message(&raw, &CommitLintPolicy::skill());
         assert_eq!(
             violations,
             vec![
@@ -990,7 +958,7 @@ fixup! Adjust journal recovery
 
 Multi-commit: wip-checkpoint
 ";
-        let violations = lint_commit_message(raw, &CommitLintPolicy::default());
+        let violations = lint_commit_message(raw, &CommitLintPolicy::skill());
         assert_eq!(
             violations,
             vec![
@@ -1005,9 +973,36 @@ Multi-commit: wip-checkpoint
     }
 
     #[test]
-    fn skips_fenced_code_blocks_and_tables_for_body_line_length() {
+    fn rejects_body_prose_lines_exceeding_72_chars() {
+        let long_line = "This prose line is intentionally longer than seventy-two characters long.";
+        assert_eq!(long_line.chars().count(), 73);
+        let raw = format!("Enforce body line width\n\n{long_line}\n");
+        let violations = lint_commit_message(&raw, &CommitLintPolicy::skill());
+        assert_eq!(
+            violations,
+            vec![CommitViolation::BodyLineTooLong {
+                line: 3,
+                actual: 73,
+                max: 72,
+            }]
+        );
+    }
+
+    #[test]
+    fn accepts_body_prose_line_at_exactly_72_chars() {
+        let exact_line = "This prose line is carefully sized to sit at exactly seventy-two chars..";
+        assert_eq!(exact_line.chars().count(), 72);
+        let raw = format!("Enforce body line width\n\n{exact_line}\n");
+        assert_eq!(
+            lint_commit_message(&raw, &CommitLintPolicy::skill()),
+            Vec::new()
+        );
+    }
+
+    #[test]
+    fn exempts_fences_tables_unbreakable_tokens_trailers_and_comment_markers() {
         let raw = "\
-Document wide table and code sample
+Document exempt long lines in commit body
 
 | Column A | Column B | Column C | Column D | Column E | Column F | Column G |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -1015,119 +1010,60 @@ Document wide table and code sample
 ```rust
 let very_long_code_line = \"this line is intentionally longer than seventy-two characters\";
 ```
+
+~~~text
+another_very_long_line_inside_a_tilde_fenced_code_block_that_exceeds_seventy_two_chars
+~~~
+
+https://example.com/specs/commit-message-policy/v1/unwrapped-prose/long-path
+
+- https://example.com/specs/commit-message-policy/v1/71-char-url-in-list
+
+See /nix/store/0123456789abcdef0123456789abcdef-git-marshal-0.1.0/bin/git-marshal.
+
+Run `git-marshal merge elevate --reason \"merge\" -- gh pr merge 123 --repo nhooey/repo --merge`.
+
+[//]: # (pr-body: generated from 0123456789abcdef; digest 0123456789abcdef0123456789abcdef)
+
+<!-- html comment marker that intentionally exceeds seventy-two characters in length -->
+
+Assisted-by: antigravity:gemini-4-neon-with-a-very-long-model-identifier-name
+Co-authored-by: Very Long Contributor Name <very-long-contributor-email@example.com>
+Signed-off-by: Another Long Contributor Name <another-contributor-email@example.com>
 ";
-        let violations = lint_commit_message(raw, &CommitLintPolicy::default());
+        let violations = lint_commit_message(raw, &CommitLintPolicy::skill());
         assert_eq!(violations, Vec::new());
     }
 
     #[test]
-    fn hard_wrap_detector_accepts_unwrapped_and_one_sentence_per_line_prose() {
-        let body = "\
-This is a single unwrapped paragraph that extends well past column seventy-two without any manual line breaks.
+    fn rejects_long_prose_containing_only_short_url_or_short_inline_code() {
+        let raw = "\
+Reject long prose with short tokens
 
-First sentence ends with a period.
-Second sentence ends with a question mark?
-Third sentence ends with an exclamation!
-Fourth sentence introduces a detail:
-Fifth sentence ends with a semicolon;
-Sixth sentence ends inside parens (like this.)
-Seventh sentence ends with a quote \"like this.\"
-Eighth sentence ends with code `like this.`
-Ninth sentence ends with brackets [see note.]
+See https://example.com/short for a detailed explanation that stretches past column 72.
+Call `foo_bar` when rebuilding the stack so the line still exceeds seventy-two chars.
+Note: This prose line starts with a word and colon but still exceeds seventy-two chars.
 ";
-        assert_eq!(detect_hard_wrapped_lines(body), Vec::new());
-    }
-
-    #[test]
-    fn hard_wrap_detector_accepts_lists_fences_tables_headings_blockquotes_and_trailers() {
-        let body = "\
-## Summary
-Intro line right under heading.
-
-- First unwrapped bullet item without terminal punctuation
-- Second unwrapped bullet item without terminal punctuation
-* Star bullet item
-+ Plus bullet item
-1. Ordered list item without period
-2. Ordered item with two sentences.
-   Second sentence on indented continuation line.
-
-```rust
-let wrapped_code =
-    foo
-    + bar
-```
-
-~~~text
-line one inside tilde fence
-line two inside tilde fence
-~~~
-
-    indented code line one
-    indented code line two
-
-| Column A | Column B |
-| --- | --- |
-| value one | value two |
-
-> Quoted line one without punctuation
-> Quoted line two without punctuation
-
-Signed-off-by: Alice <alice@example.com>
-Assisted-by: test:model
-";
-        assert_eq!(detect_hard_wrapped_lines(body), Vec::new());
-    }
-
-    #[test]
-    fn hard_wrap_detector_flags_72_column_wrapped_prose_paragraph() {
-        let body = "\
-Validate subject length, separator lines, and trailer rules so stack
-builds fail before pushing.
-";
+        let violations = lint_commit_message(raw, &CommitLintPolicy::skill());
         assert_eq!(
-            detect_hard_wrapped_lines(body),
-            vec![HardWrapViolation {
-                line: 1,
-                next_line: 2,
-                text: "Validate subject length, separator lines, and trailer rules so stack"
-                    .to_owned(),
-                next_text: "builds fail before pushing.".to_owned(),
-            }]
-        );
-    }
-
-    #[test]
-    fn hard_wrap_detector_flags_hard_wrapped_bullet_continuation() {
-        let body = "\
-- Add a mechanical hard-wrap detector that rejects
-  mid-sentence line breaks in bullet items.
-";
-        assert_eq!(
-            detect_hard_wrapped_lines(body),
-            vec![HardWrapViolation {
-                line: 1,
-                next_line: 2,
-                text: "- Add a mechanical hard-wrap detector that rejects".to_owned(),
-                next_text: "mid-sentence line breaks in bullet items.".to_owned(),
-            }]
-        );
-    }
-
-    #[test]
-    fn hard_wrap_detector_flags_four_space_continuation_inside_ordered_list() {
-        let body = "\
-10. Ordered list item that wraps
-    onto a four-space indented continuation line.
-";
-        assert_eq!(
-            detect_hard_wrapped_lines(body),
-            vec![HardWrapViolation {
-                line: 1,
-                next_line: 2,
-                text: "10. Ordered list item that wraps".to_owned(),
-                next_text: "onto a four-space indented continuation line.".to_owned(),
-            }]
+            violations,
+            vec![
+                CommitViolation::BodyLineTooLong {
+                    line: 3,
+                    actual: 87,
+                    max: 72,
+                },
+                CommitViolation::BodyLineTooLong {
+                    line: 4,
+                    actual: 85,
+                    max: 72,
+                },
+                CommitViolation::BodyLineTooLong {
+                    line: 5,
+                    actual: 87,
+                    max: 72,
+                },
+            ]
         );
     }
 }
