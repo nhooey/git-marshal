@@ -1,0 +1,3 @@
+Reject unwrapped prose lines exceeding 72 columns
+
+Unwrapped prose lines exceeding seventy-two characters are rejected by the commit linter so git log remains readable in standard terminals.

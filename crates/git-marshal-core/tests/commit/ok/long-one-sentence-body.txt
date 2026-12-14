@@ -1,4 +1,0 @@
-Unify commit-body wrapping policy across gates and PR sync
-
-Unwrapped single-sentence lines exceeding seventy-two characters are accepted cleanly so GitHub renders paragraphs without awkward mid-sentence line breaks across narrow viewports.
-Each sentence sits on its own line so diffs stay focused and mechanical hard-wrap detection stays unambiguous without a seventy-two column ceiling.

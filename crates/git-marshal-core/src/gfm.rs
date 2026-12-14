@@ -5,6 +5,10 @@ use std::collections::BTreeSet;
 use comrak::nodes::{AstNode, NodeLink, NodeValue};
 use comrak::{Arena, Options, format_commonmark, parse_document};
 
+use crate::commit::{
+    is_closing_fence, is_comment_marker_line, is_heading, is_list_marker, is_thematic_break,
+    opening_fence, parse_trailer_line,
+};
 use crate::forge::RepoId;
 
 /// A parsed `path:line` or `path:start-end` code reference from an inline code
@@ -79,17 +83,219 @@ fn parse_positive_line_number(token: &str) -> Option<u32> {
     (parsed > 0).then_some(parsed)
 }
 
-/// Joins soft-wrapped lines inside GFM paragraphs while preserving headings,
-/// lists, blockquotes, tables, hard line breaks, and code blocks.
+/// Joins soft-wrapped lines inside Markdown prose paragraphs, blockquotes, and
+/// list-item continuations while preserving blank lines, headings, fenced code
+/// blocks, tables, trailers, HTML comment markers (`[//]: # (...)`), and
+/// explicit hard line breaks verbatim.
 #[must_use]
 pub fn unwrap_paragraphs(markdown: &str) -> String {
-    let arena = Arena::new();
-    let options = gfm_options();
-    let root = parse_document(&arena, markdown, &options);
+    if markdown.is_empty() {
+        return String::new();
+    }
 
-    replace_soft_breaks(root);
+    let normalized = markdown.replace("\r\n", "\n");
+    let has_trailing_newline = normalized.ends_with('\n');
+    let lines: Vec<&str> = normalized.lines().collect();
+    let trailer_line_indices = pure_trailer_block_indices(&lines);
 
-    render_ast(root, &options)
+    let mut out: Vec<String> = Vec::new();
+    let mut pending: Option<PendingParagraph> = None;
+    let mut idx = 0usize;
+
+    while idx < lines.len() {
+        let line = lines[idx];
+        let trimmed = line.trim_start();
+
+        // 1. Fenced code block (verbatim).
+        if let Some((open_ch, open_len)) = opening_fence(trimmed) {
+            flush_pending(&mut pending, &mut out);
+            out.push(line.to_owned());
+            idx += 1;
+            while idx < lines.len() {
+                let inner = lines[idx];
+                out.push(inner.to_owned());
+                idx += 1;
+                if is_closing_fence(inner.trim_start(), open_ch, open_len) {
+                    break;
+                }
+            }
+            continue;
+        }
+
+        // 2. Blank line (paragraph boundary).
+        if trimmed.is_empty() {
+            flush_pending(&mut pending, &mut out);
+            out.push(String::new());
+            idx += 1;
+            continue;
+        }
+
+        // 3. Blockquote block: recursively unwrap inner content while preserving
+        //    blockquote structure and paragraph boundaries.
+        if trimmed.starts_with('>') {
+            flush_pending(&mut pending, &mut out);
+            let indent_len = line.len() - trimmed.len();
+            let indent = &line[..indent_len];
+            let mut inner_lines = Vec::new();
+            while idx < lines.len() {
+                let candidate = lines[idx];
+                let candidate_trimmed = candidate.trim_start();
+                let Some(after_gt) = candidate_trimmed.strip_prefix('>') else {
+                    break;
+                };
+                let inner = after_gt.strip_prefix(' ').unwrap_or(after_gt);
+                inner_lines.push(inner);
+                idx += 1;
+            }
+            let inner_doc = inner_lines.join("\n");
+            let unwrapped_inner = unwrap_paragraphs(&inner_doc);
+            for inner_line in unwrapped_inner.split('\n') {
+                if inner_line.is_empty() {
+                    out.push(format!("{indent}>"));
+                } else {
+                    out.push(format!("{indent}> {inner_line}"));
+                }
+            }
+            continue;
+        }
+
+        // 4. Standalone structural / metadata / trailer lines (verbatim).
+        if is_heading(trimmed)
+            || is_thematic_break(trimmed)
+            || trimmed.starts_with('|')
+            || is_comment_marker_line(trimmed)
+            || trailer_line_indices.contains(&idx)
+            || parse_trailer_line(trimmed).is_some_and(|trailer| trailer.key.contains('-'))
+        {
+            flush_pending(&mut pending, &mut out);
+            out.push(line.to_owned());
+            idx += 1;
+            continue;
+        }
+
+        // 5. List item start (flush previous item/paragraph so separate items
+        //    are never merged).
+        if is_list_marker(trimmed) {
+            flush_pending(&mut pending, &mut out);
+            pending = Some(PendingParagraph::start(line));
+            idx += 1;
+            continue;
+        }
+
+        // 6. Regular prose or indented list-item continuation line.
+        if let Some(current) = pending.as_mut() {
+            if current.hard_break {
+                flush_pending(&mut pending, &mut out);
+                pending = Some(PendingParagraph::start(line));
+            } else {
+                current.push_continuation(trimmed, line);
+            }
+        } else {
+            pending = Some(PendingParagraph::start(line));
+        }
+        idx += 1;
+    }
+
+    flush_pending(&mut pending, &mut out);
+
+    let mut result = out.join("\n");
+    if has_trailing_newline {
+        result.push('\n');
+    }
+    result
+}
+
+struct PendingParagraph {
+    text: String,
+    hard_break: bool,
+}
+
+impl PendingParagraph {
+    fn start(line: &str) -> Self {
+        let hard_break = is_hard_line_break(line);
+        let text = if hard_break {
+            line.to_owned()
+        } else {
+            line.trim_end().to_owned()
+        };
+        Self { text, hard_break }
+    }
+
+    fn push_continuation(&mut self, trimmed_start: &str, raw_line: &str) {
+        let hard_break = is_hard_line_break(raw_line);
+        let piece = if hard_break {
+            trimmed_start
+        } else {
+            trimmed_start.trim_end()
+        };
+        self.text.push(' ');
+        self.text.push_str(piece);
+        self.hard_break = hard_break;
+    }
+}
+
+fn flush_pending(pending: &mut Option<PendingParagraph>, out: &mut Vec<String>) {
+    if let Some(paragraph) = pending.take() {
+        out.push(paragraph.text);
+    }
+}
+
+fn is_hard_line_break(line: &str) -> bool {
+    line.ends_with("  ") || line.ends_with('\\')
+}
+
+/// Returns line indices that belong to contiguous non-blank blocks where every
+/// line parses as a git trailer (`Key: value`), skipping fenced code blocks.
+fn pure_trailer_block_indices(lines: &[&str]) -> BTreeSet<usize> {
+    let mut indices = BTreeSet::new();
+    let mut fence: Option<(char, usize)> = None;
+    let mut block_start: Option<usize> = None;
+    let mut block_all_trailers = true;
+
+    for (idx, &line) in lines.iter().enumerate() {
+        let trimmed = line.trim_start();
+        if let Some((open_ch, open_len)) = fence {
+            if is_closing_fence(trimmed, open_ch, open_len) {
+                fence = None;
+            }
+            continue;
+        }
+        if let Some(opened) = opening_fence(trimmed) {
+            if let Some(start) = block_start.take()
+                && block_all_trailers
+            {
+                indices.extend(start..idx);
+            }
+            fence = Some(opened);
+            block_all_trailers = true;
+            continue;
+        }
+        if trimmed.is_empty() {
+            if let Some(start) = block_start.take()
+                && block_all_trailers
+            {
+                indices.extend(start..idx);
+            }
+            block_all_trailers = true;
+            continue;
+        }
+
+        if block_start.is_none() {
+            block_start = Some(idx);
+            block_all_trailers = true;
+        }
+        if parse_trailer_line(trimmed).is_none() {
+            block_all_trailers = false;
+        }
+    }
+
+    if let Some(start) = block_start
+        && block_all_trailers
+    {
+        indices.extend(start..lines.len());
+    }
+
+    indices
 }
 
 /// Replaces inline code spans matching `path:line` or `path:start-end` with
@@ -100,9 +306,14 @@ pub fn linkify_code_references(markdown: &str, repo: &RepoId, commit_sha: &str) 
     let options = gfm_options();
     let root = parse_document(&arena, markdown, &options);
 
-    linkify_node(&arena, root, repo, commit_sha, false);
+    let mut changed = false;
+    linkify_node(&arena, root, repo, commit_sha, false, &mut changed);
 
-    render_ast(root, &options)
+    if changed {
+        render_ast(root, &options)
+    } else {
+        markdown.to_owned()
+    }
 }
 
 /// Normalizes a GFM document through the `comrak` AST so cosmetic formatting
@@ -295,6 +506,7 @@ fn linkify_node<'a>(
     repo: &RepoId,
     commit_sha: &str,
     inside_link: bool,
+    changed: &mut bool,
 ) {
     let now_inside_link = inside_link || matches!(node.data.borrow().value, NodeValue::Link(_));
 
@@ -317,11 +529,12 @@ fn linkify_node<'a>(
                 child.insert_before(link_node);
                 child.detach();
                 link_node.append(child);
+                *changed = true;
                 continue;
             }
         }
 
-        linkify_node(arena, child, repo, commit_sha, now_inside_link);
+        linkify_node(arena, child, repo, commit_sha, now_inside_link, changed);
     }
 }
 
@@ -377,9 +590,106 @@ let b = 2;
 ";
 
         let output = unwrap_paragraphs(input);
-        assert!(output.contains("First line of a wrapped paragraph that continues here."));
-        assert!(output.contains("List item one continues on line two."));
-        assert!(output.contains("``` rust\nlet a = 1;\nlet b = 2;\n```"));
+        assert_eq!(
+            output,
+            "\
+First line of a wrapped paragraph that continues here.
+
+- List item one continues on line two.
+- List item two.
+
+```rust
+let a = 1;
+let b = 2;
+```
+"
+        );
+        // Round-trip idempotency.
+        assert_eq!(unwrap_paragraphs(&output), output);
+    }
+
+    #[test]
+    fn unwraps_complex_markdown_and_preserves_structure_idempotently() {
+        let input = "\
+## Summary
+First paragraph wraps
+across three lines
+of normal prose.
+
+Second paragraph also
+wraps cleanly.
+
+### Details
+
+- Bullet one wraps onto
+  a second indented line
+  and a third line.
+  - Nested bullet wraps
+    onto a continuation.
+- Bullet two stays separate.
+
+1. First numbered item
+   continues here.
+2. Second numbered item.
+
+> Quoted prose wraps
+> across two lines.
+>
+> Second quoted paragraph
+> also wraps cleanly.
+
+| Column A | Column B |
+| --- | --- |
+| value one | value two |
+
+~~~sh
+echo \"line one\"
+echo \"line two\"
+~~~
+
+Assisted-by: antigravity:gemini-4-neon
+Co-authored-by: Alice <alice@example.com>
+
+[//]: # (pr-body: generated from abcdef1; digest 0123456789abcdef)
+";
+
+        let expected = "\
+## Summary
+First paragraph wraps across three lines of normal prose.
+
+Second paragraph also wraps cleanly.
+
+### Details
+
+- Bullet one wraps onto a second indented line and a third line.
+  - Nested bullet wraps onto a continuation.
+- Bullet two stays separate.
+
+1. First numbered item continues here.
+2. Second numbered item.
+
+> Quoted prose wraps across two lines.
+>
+> Second quoted paragraph also wraps cleanly.
+
+| Column A | Column B |
+| --- | --- |
+| value one | value two |
+
+~~~sh
+echo \"line one\"
+echo \"line two\"
+~~~
+
+Assisted-by: antigravity:gemini-4-neon
+Co-authored-by: Alice <alice@example.com>
+
+[//]: # (pr-body: generated from abcdef1; digest 0123456789abcdef)
+";
+
+        let output = unwrap_paragraphs(input);
+        assert_eq!(output, expected);
+        assert_eq!(unwrap_paragraphs(&output), output);
     }
 
     #[test]

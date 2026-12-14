@@ -356,13 +356,6 @@ fn violation_to_offence(commit_sha: &str, violation: CommitViolation) -> Message
             "line-too-long",
             format!("line {line} is {actual} chars (max {max})"),
         ),
-        CommitViolation::HardWrappedBody(v) => (
-            "hard-wrapped-body",
-            format!(
-                "body line {} -> {} is hard-wrapped mid-sentence",
-                v.line, v.next_line
-            ),
-        ),
         CommitViolation::InvalidConventionalSubject => (
             "invalid-conventional-subject",
             "subject does not match Conventional Commits format".to_owned(),
