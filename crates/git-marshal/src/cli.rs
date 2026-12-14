@@ -275,7 +275,7 @@ enum Command {
         format: StatusFormatArg,
     },
 
-    /// Poll one or more pull requests for check, comment, review-thread, and state changes.
+    /// Poll one or more pull requests for check, comment, review, mergeability, base-branch, and state changes.
     Watch {
         /// Default repository slug (`owner/name`; defaults to `origin`) for bare PR numbers.
         #[arg(long)]
