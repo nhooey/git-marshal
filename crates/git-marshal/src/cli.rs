@@ -1774,6 +1774,7 @@ fn run_guard(explicit_mode: Option<GuardModeArg>) -> i32 {
         .ok()
         .and_then(|val| {
             val.get("cwd")
+                .or_else(|| val.get("working_directory"))
                 .or_else(|| val.get("tool_input").and_then(|input| input.get("Cwd")))
                 .and_then(serde_json::Value::as_str)
                 .map(PathBuf::from)
@@ -1785,10 +1786,14 @@ fn run_guard(explicit_mode: Option<GuardModeArg>) -> i32 {
         Some(GuardModeArg::Remind) => GuardMode::Remind,
         Some(GuardModeArg::Off) => GuardMode::Off,
         None => {
-            let texts = read_preference_files(
+            let mut texts = read_preference_files(
                 "github-hygiene-pull-request-mirrors-commit",
                 &cwd_from_payload,
             );
+            texts.extend(read_preference_files(
+                "github-pull-requests",
+                &cwd_from_payload,
+            ));
             mode_from_preferences(&texts)
         }
     };
@@ -2300,7 +2305,7 @@ fn load_single_commit_policy(project_dir: &Path) -> crate::sync::policy::SingleC
 
 fn read_preference_files(skill: &str, project_dir: &Path) -> Vec<String> {
     let filename = format!("{skill}.preferences.md");
-    let user_path = std::env::var("CLAUDE_CONFIG_DIR")
+    let user_claude_path = std::env::var("CLAUDE_CONFIG_DIR")
         .ok()
         .map(|config_dir| PathBuf::from(config_dir).join("skills").join(&filename))
         .or_else(|| {
@@ -2312,6 +2317,13 @@ fn read_preference_files(skill: &str, project_dir: &Path) -> Vec<String> {
             })
         });
 
+    let user_agents_path = std::env::var("HOME").ok().map(|home| {
+        PathBuf::from(home)
+            .join(".agents")
+            .join("skills")
+            .join(&filename)
+    });
+
     let project_path = std::env::var("CLAUDE_PROJECT_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|_| project_dir.to_path_buf())
@@ -2319,8 +2331,9 @@ fn read_preference_files(skill: &str, project_dir: &Path) -> Vec<String> {
         .join("skills")
         .join(&filename);
 
-    user_path
+    user_claude_path
         .into_iter()
+        .chain(user_agents_path)
         .chain(std::iter::once(project_path))
         .filter_map(|path| std::fs::read_to_string(path).ok())
         .collect()

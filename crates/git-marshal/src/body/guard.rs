@@ -94,6 +94,7 @@ pub fn extract_hook_command(payload_json: &str) -> Option<HookCommandInput> {
 
     let cwd = parsed
         .get("cwd")
+        .or_else(|| parsed.get("working_directory"))
         .or_else(|| tool_input.get("Cwd"))
         .and_then(serde_json::Value::as_str)
         .map(str::to_owned);
@@ -633,6 +634,19 @@ mod tests {
         assert_eq!(
             mode_from_preferences(&["- Write guard: off\n".to_owned()]),
             GuardMode::Off
+        );
+    }
+
+    #[test]
+    fn extracts_antigravity_working_directory() {
+        let payload = r#"{"tool_name":"run_command","working_directory":"/tmp/work","tool_input":{"CommandLine":"gh pr create --fill"}}"#;
+        assert_eq!(
+            extract_hook_command(payload),
+            Some(HookCommandInput {
+                command_line: "gh pr create --fill".to_owned(),
+                cwd: Some("/tmp/work".to_owned()),
+                harness: HookHarness::Antigravity,
+            })
         );
     }
 }
