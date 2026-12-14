@@ -7,10 +7,11 @@ use std::fmt;
 use std::time::Duration;
 
 use git_marshal_core::forge::{
-    CheckConclusion, Forge, ForgeError, PullRequest, PullRequestState, RepoId,
+    CheckConclusion, Forge, ForgeError, MergeableState, PullRequest, PullRequestState, RepoId,
+    ReviewDecision,
 };
 use git_marshal_core::stack::PrNumber;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// A resolved pull request target (`owner/name#number`).
@@ -259,15 +260,27 @@ pub struct WatchOptions {
     pub verbose: bool,
 }
 
+/// Immutable snapshot of a single review thread's watchable fields.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewThreadSnapshot {
+    pub is_resolved: bool,
+    pub path: Option<String>,
+    pub line: Option<u32>,
+    pub comments: BTreeMap<u64, (String, String)>,
+}
+
 /// Immutable snapshot of a pull request's watchable fields.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WatchSnapshot {
     pub state: PullRequestState,
     pub is_draft: bool,
     pub head_sha: String,
+    pub base_ref: String,
+    pub mergeable: MergeableState,
+    pub review_decision: Option<ReviewDecision>,
     pub checks: BTreeMap<String, CheckConclusion>,
     pub comments: BTreeMap<u64, (String, String)>,
-    pub review_threads: BTreeMap<String, bool>,
+    pub review_threads: BTreeMap<String, ReviewThreadSnapshot>,
 }
 
 impl WatchSnapshot {
@@ -287,22 +300,56 @@ impl WatchSnapshot {
         let review_threads = pr
             .review_threads
             .iter()
-            .map(|t| (t.id.clone(), t.is_resolved))
+            .map(|t| {
+                let thread_comments = t
+                    .comments
+                    .iter()
+                    .map(|c| (c.id, (c.author.clone(), c.body.clone())))
+                    .collect();
+                (
+                    t.id.clone(),
+                    ReviewThreadSnapshot {
+                        is_resolved: t.is_resolved,
+                        path: t.path.clone(),
+                        line: t.line,
+                        comments: thread_comments,
+                    },
+                )
+            })
             .collect();
 
         Self {
             state: pr.state,
             is_draft: pr.is_draft,
             head_sha: pr.head_sha.clone(),
+            base_ref: pr.base_ref.clone(),
+            mergeable: pr.mergeable,
+            review_decision: pr.review_decision,
             checks,
             comments,
             review_threads,
         }
     }
+
+    /// Carries forward settled transient fields (such as `mergeable`) from
+    /// `prev` when the latest forge response reports an unsettled value
+    /// (`MergeableState::Unknown`).
+    #[must_use]
+    pub fn with_previous(&self, prev: Option<&Self>) -> Self {
+        let mergeable = match self.mergeable {
+            MergeableState::Unknown => prev.map_or(MergeableState::Unknown, |p| p.mergeable),
+            MergeableState::Mergeable => MergeableState::Mergeable,
+            MergeableState::Conflicting => MergeableState::Conflicting,
+        };
+        Self {
+            mergeable,
+            ..self.clone()
+        }
+    }
 }
 
 /// One structured event emitted when watched pull request state changes.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "kebab-case")]
 pub enum WatchEvent {
     StateChanged {
@@ -311,6 +358,16 @@ pub enum WatchEvent {
     },
     HeadUpdated {
         head_sha: String,
+    },
+    BaseRefChanged {
+        previous: String,
+        base_ref: String,
+    },
+    MergeabilityChanged {
+        mergeable: MergeableState,
+    },
+    ReviewDecisionChanged {
+        review_decision: Option<ReviewDecision>,
     },
     CheckChanged {
         name: String,
@@ -321,9 +378,28 @@ pub enum WatchEvent {
         author: String,
         preview: String,
     },
+    CommentEdited {
+        id: u64,
+        author: String,
+        preview: String,
+    },
     ReviewThreadChanged {
         id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        line: Option<u32>,
         is_resolved: bool,
+    },
+    ReviewThreadCommentAdded {
+        thread_id: String,
+        comment_id: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        line: Option<u32>,
+        author: String,
+        preview: String,
     },
 }
 
@@ -361,6 +437,19 @@ pub fn diff_snapshots(
         head_sha: curr.head_sha.clone(),
     });
 
+    let base_ref_event = (before.base_ref != curr.base_ref).then(|| WatchEvent::BaseRefChanged {
+        previous: before.base_ref.clone(),
+        base_ref: curr.base_ref.clone(),
+    });
+
+    let mergeability_event = diff_mergeability(before.mergeable, curr.mergeable);
+
+    let review_decision_event = (before.review_decision != curr.review_decision).then_some(
+        WatchEvent::ReviewDecisionChanged {
+            review_decision: curr.review_decision,
+        },
+    );
+
     let check_events = curr
         .checks
         .iter()
@@ -370,32 +459,91 @@ pub fn diff_snapshots(
             conclusion,
         });
 
-    let comment_events = curr
-        .comments
-        .iter()
-        .filter(|(id, _)| !before.comments.contains_key(*id))
-        .map(|(&id, (author, body))| WatchEvent::CommentAdded {
-            id,
-            author: author.clone(),
-            preview: first_line_preview(body, 80),
-        });
+    let comment_events =
+        curr.comments
+            .iter()
+            .filter_map(|(&id, (author, body))| match before.comments.get(&id) {
+                None => Some(WatchEvent::CommentAdded {
+                    id,
+                    author: author.clone(),
+                    preview: first_line_preview(body, 80),
+                }),
+                Some((_, prev_body)) if prev_body != body => Some(WatchEvent::CommentEdited {
+                    id,
+                    author: author.clone(),
+                    preview: first_line_preview(body, 80),
+                }),
+                Some(_) => None,
+            });
 
-    let thread_events = curr
-        .review_threads
-        .iter()
-        .filter(|(id, resolved)| before.review_threads.get(*id) != Some(*resolved))
-        .map(|(id, &is_resolved)| WatchEvent::ReviewThreadChanged {
-            id: id.clone(),
-            is_resolved,
-        });
+    let thread_events = curr.review_threads.iter().flat_map(|(id, curr_thread)| {
+        let prev_thread = before.review_threads.get(id);
+        let thread_changed = prev_thread
+            .is_none_or(|prev| prev.is_resolved != curr_thread.is_resolved)
+            .then(|| WatchEvent::ReviewThreadChanged {
+                id: id.clone(),
+                path: curr_thread.path.clone(),
+                line: curr_thread.line,
+                is_resolved: curr_thread.is_resolved,
+            });
+        let thread_comments = curr_thread
+            .comments
+            .iter()
+            .filter(move |(comment_id, _)| {
+                prev_thread.is_none_or(|prev| !prev.comments.contains_key(*comment_id))
+            })
+            .map(
+                move |(&comment_id, (author, body))| WatchEvent::ReviewThreadCommentAdded {
+                    thread_id: id.clone(),
+                    comment_id,
+                    path: curr_thread.path.clone(),
+                    line: curr_thread.line,
+                    author: author.clone(),
+                    preview: first_line_preview(body, 80),
+                },
+            );
+        thread_changed.into_iter().chain(thread_comments)
+    });
 
     state_event
         .into_iter()
         .chain(head_event)
+        .chain(base_ref_event)
+        .chain(mergeability_event)
+        .chain(review_decision_event)
         .chain(check_events)
         .chain(comment_events)
         .chain(thread_events)
         .collect()
+}
+
+fn diff_mergeability(prev: MergeableState, curr: MergeableState) -> Option<WatchEvent> {
+    match (prev, curr) {
+        (MergeableState::Mergeable | MergeableState::Unknown, MergeableState::Conflicting) => {
+            Some(WatchEvent::MergeabilityChanged {
+                mergeable: MergeableState::Conflicting,
+            })
+        }
+        (MergeableState::Conflicting, MergeableState::Mergeable) => {
+            Some(WatchEvent::MergeabilityChanged {
+                mergeable: MergeableState::Mergeable,
+            })
+        }
+        (MergeableState::Mergeable | MergeableState::Unknown, MergeableState::Mergeable)
+        | (MergeableState::Conflicting, MergeableState::Conflicting)
+        | (
+            MergeableState::Mergeable | MergeableState::Conflicting | MergeableState::Unknown,
+            MergeableState::Unknown,
+        ) => None,
+    }
+}
+
+fn format_thread_location(path: Option<&str>, line: Option<u32>) -> Option<String> {
+    match (path, line) {
+        (Some(path), Some(line)) => Some(format!("{path}:{line}")),
+        (Some(path), None) => Some(path.to_owned()),
+        (None, Some(_) | None) => None,
+    }
 }
 
 /// Formats one [`WatchEvent`] as a single structured line.
@@ -406,6 +554,14 @@ pub fn format_event_line(event: &WatchEvent) -> String {
             format!("state: {state:?} (draft={is_draft})")
         }
         WatchEvent::HeadUpdated { head_sha } => format!("head: {head_sha}"),
+        WatchEvent::BaseRefChanged { previous, base_ref } => {
+            format!("base: {previous} -> {base_ref}")
+        }
+        WatchEvent::MergeabilityChanged { mergeable } => format!("mergeable: {mergeable:?}"),
+        WatchEvent::ReviewDecisionChanged { review_decision } => match review_decision {
+            Some(decision) => format!("review: {decision:?}"),
+            None => "review: None".to_owned(),
+        },
         WatchEvent::CheckChanged { name, conclusion } => {
             format!("check: {name} -> {conclusion:?}")
         }
@@ -414,9 +570,33 @@ pub fn format_event_line(event: &WatchEvent) -> String {
             author,
             preview,
         } => format!("comment #{id} by @{author}: {preview}"),
-        WatchEvent::ReviewThreadChanged { id, is_resolved } => {
-            format!("thread {id}: resolved={is_resolved}")
-        }
+        WatchEvent::CommentEdited {
+            id,
+            author,
+            preview,
+        } => format!("comment #{id} edited by @{author}: {preview}"),
+        WatchEvent::ReviewThreadChanged {
+            id,
+            path,
+            line,
+            is_resolved,
+        } => match format_thread_location(path.as_deref(), *line) {
+            Some(loc) => format!("thread {id} ({loc}): resolved={is_resolved}"),
+            None => format!("thread {id}: resolved={is_resolved}"),
+        },
+        WatchEvent::ReviewThreadCommentAdded {
+            thread_id,
+            comment_id,
+            path,
+            line,
+            author,
+            preview,
+        } => match format_thread_location(path.as_deref(), *line) {
+            Some(loc) => {
+                format!("thread {thread_id} ({loc}) comment #{comment_id} by @{author}: {preview}")
+            }
+            None => format!("thread {thread_id} comment #{comment_id} by @{author}: {preview}"),
+        },
     }
 }
 
@@ -615,10 +795,10 @@ where
                     stop_reason: WatchStopReason::TimedOut,
                 });
             };
-            let next = WatchSnapshot::from_pr(&pr);
+            let raw_next = WatchSnapshot::from_pr(&pr);
             let prev = snapshots.get(&target);
             let quiet = poll_index == 0 && (options.quiet_initial || options.exit_on_event);
-            let events = diff_snapshots(prev, &next, quiet);
+            let events = diff_snapshots(prev, &raw_next, quiet);
 
             if !events.is_empty() {
                 emitted_any = true;
@@ -627,6 +807,7 @@ where
                 }
             }
 
+            let next = raw_next.with_previous(prev);
             let terminal = is_terminal_state(next.state);
             snapshots.insert(target.clone(), next);
             if !terminal {
@@ -880,7 +1061,7 @@ mod tests {
     use std::collections::VecDeque;
 
     use git_marshal_core::forge::{
-        CheckRun, CreatePullRequest, IssueComment, MergeableState, UpdatePullRequest,
+        CheckRun, CreatePullRequest, IssueComment, MergeableState, ReviewThread, UpdatePullRequest,
     };
 
     use super::*;
@@ -1002,69 +1183,198 @@ mod tests {
         }
     }
 
-    fn sample_snapshot(state: PullRequestState, check: CheckConclusion) -> WatchSnapshot {
-        WatchSnapshot {
-            state,
-            is_draft: false,
-            head_sha: "abc1234".to_owned(),
-            checks: [("crate-tests".to_owned(), check)].into_iter().collect(),
-            comments: BTreeMap::new(),
-            review_threads: BTreeMap::new(),
+    #[derive(Debug, Deserialize)]
+    struct WatchEventsFixtures {
+        scenarios: Vec<WatchScenarioFixture>,
+        format_cases: Vec<FormatCaseFixture>,
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct WatchScenarioFixture {
+        name: String,
+        #[serde(default)]
+        quiet_initial: bool,
+        polls: Vec<PollFixture>,
+        #[serde(default)]
+        expected_events: Vec<WatchEvent>,
+        #[serde(default)]
+        expected_lines: Vec<String>,
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct PollFixture {
+        #[serde(default = "default_open_state")]
+        state: PullRequestState,
+        #[serde(default)]
+        is_draft: bool,
+        #[serde(default = "default_head_sha")]
+        head_sha: String,
+        #[serde(default = "default_base_ref")]
+        base_ref: String,
+        #[serde(default = "default_mergeable_state")]
+        mergeable: MergeableState,
+        #[serde(default)]
+        review_decision: Option<ReviewDecision>,
+        #[serde(default)]
+        checks: Vec<CheckFixture>,
+        #[serde(default)]
+        comments: Vec<CommentFixture>,
+        #[serde(default)]
+        review_threads: Vec<ReviewThread>,
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct CheckFixture {
+        name: String,
+        conclusion: CheckConclusion,
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct CommentFixture {
+        id: u64,
+        author: String,
+        body: String,
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct FormatCaseFixture {
+        event: WatchEvent,
+        line: String,
+        tag: String,
+        #[serde(default)]
+        omitted_json_fields: Vec<String>,
+    }
+
+    const fn default_open_state() -> PullRequestState {
+        PullRequestState::Open
+    }
+
+    fn default_head_sha() -> String {
+        "abc1234".to_owned()
+    }
+
+    fn default_base_ref() -> String {
+        "main".to_owned()
+    }
+
+    const fn default_mergeable_state() -> MergeableState {
+        MergeableState::Mergeable
+    }
+
+    impl PollFixture {
+        fn into_pr(self, target: &WatchTarget) -> PullRequest {
+            PullRequest {
+                repo: target.repo.clone(),
+                number: target.number,
+                title: format!("PR {}", target.number.get()),
+                body: String::new(),
+                state: self.state,
+                is_draft: self.is_draft,
+                head_ref: "feature".to_owned(),
+                head_sha: self.head_sha,
+                base_ref: self.base_ref,
+                mergeable: self.mergeable,
+                review_decision: self.review_decision,
+                html_url: format!(
+                    "https://github.com/{}/pull/{}",
+                    target.repo,
+                    target.number.get()
+                ),
+                checks: self
+                    .checks
+                    .into_iter()
+                    .map(|check| CheckRun {
+                        name: check.name,
+                        conclusion: check.conclusion,
+                        details_url: None,
+                    })
+                    .collect(),
+                comments: self
+                    .comments
+                    .into_iter()
+                    .map(|comment| IssueComment {
+                        id: comment.id,
+                        author: comment.author,
+                        body: comment.body,
+                        created_at: jiff::Timestamp::UNIX_EPOCH,
+                    })
+                    .collect(),
+                review_threads: self.review_threads,
+            }
         }
     }
 
-    #[test]
-    fn quiet_initial_suppresses_initial_events_and_emits_subsequent_diffs() {
-        let initial = sample_snapshot(PullRequestState::Open, CheckConclusion::Pending);
-        assert!(diff_snapshots(None, &initial, true).is_empty());
-        assert_eq!(diff_snapshots(None, &initial, false).len(), 2);
-
-        let next = WatchSnapshot {
-            checks: [("crate-tests".to_owned(), CheckConclusion::Success)]
-                .into_iter()
-                .collect(),
-            comments: [(1, ("nhooey".to_owned(), "Looks good!".to_owned()))]
-                .into_iter()
-                .collect(),
-            ..initial.clone()
-        };
-
-        let events = diff_snapshots(Some(&initial), &next, false);
-        assert_eq!(
-            events,
-            vec![
-                WatchEvent::CheckChanged {
-                    name: "crate-tests".to_owned(),
-                    conclusion: CheckConclusion::Success,
-                },
-                WatchEvent::CommentAdded {
-                    id: 1,
-                    author: "nhooey".to_owned(),
-                    preview: "Looks good!".to_owned(),
-                },
-            ]
-        );
+    fn load_watch_event_fixtures() -> Result<WatchEventsFixtures, serde_yaml_ng::Error> {
+        serde_yaml_ng::from_str(include_str!("../../tests/fixtures/watch-events.yaml"))
     }
 
     #[test]
-    fn quiet_initial_still_emits_terminal_states() {
-        let merged = sample_snapshot(PullRequestState::Merged, CheckConclusion::Success);
-        assert_eq!(
-            diff_snapshots(None, &merged, true),
-            vec![WatchEvent::StateChanged {
-                state: PullRequestState::Merged,
-                is_draft: false,
-            }]
-        );
+    fn watch_event_scenarios_match_yaml_fixtures() -> TestResult {
+        let fixtures = load_watch_event_fixtures()?;
+        assert!(!fixtures.scenarios.is_empty());
 
-        let closed = sample_snapshot(PullRequestState::Closed, CheckConclusion::Failure);
-        assert_eq!(
-            diff_snapshots(None, &closed, true),
-            vec![WatchEvent::StateChanged {
-                state: PullRequestState::Closed,
-                is_draft: false,
-            }]
-        );
+        for (index, scenario) in fixtures.scenarios.into_iter().enumerate() {
+            let number = u64::try_from(index + 1)?;
+            let target = parse_watch_target(&format!("octocat/alpha#{number}"), None)?;
+            let poll_count = scenario.polls.len();
+            let prs = scenario
+                .polls
+                .into_iter()
+                .map(|poll| poll.into_pr(&target))
+                .collect();
+            let forge = SequenceForge::new([(target.clone(), prs)]);
+
+            let mut emitted = Vec::new();
+            poll_pull_requests(
+                &forge,
+                std::slice::from_ref(&target),
+                WatchOptions {
+                    quiet_initial: scenario.quiet_initial,
+                    exit_on_event: false,
+                    max_polls: Some(poll_count),
+                    interval_secs: 0,
+                    timeout_secs: None,
+                    verbose: false,
+                },
+                |_target, event| emitted.push(event.clone()),
+            )?;
+
+            assert_eq!(
+                emitted, scenario.expected_events,
+                "scenario `{}` emitted unexpected events",
+                scenario.name
+            );
+            let lines: Vec<String> = emitted.iter().map(format_event_line).collect();
+            assert_eq!(
+                lines, scenario.expected_lines,
+                "scenario `{}` formatted unexpected lines",
+                scenario.name
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn watch_event_formatting_matches_yaml_fixtures() -> TestResult {
+        let fixtures = load_watch_event_fixtures()?;
+        assert!(!fixtures.format_cases.is_empty());
+
+        for case in fixtures.format_cases {
+            assert_eq!(format_event_line(&case.event), case.line);
+            let value = serde_json::to_value(&case.event)?;
+            assert_eq!(
+                value.get("event").and_then(|v| v.as_str()),
+                Some(case.tag.as_str())
+            );
+            for field in case.omitted_json_fields {
+                assert!(
+                    value.get(&field).is_none(),
+                    "expected field `{field}` to be omitted in JSON for {:?}",
+                    case.event
+                );
+            }
+        }
+        Ok(())
     }
 
     #[test]

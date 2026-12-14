@@ -208,6 +208,7 @@ mod tests {
                 is_resolved: false,
                 path: Some("src/lib.rs".to_owned()),
                 line: Some(10),
+                comments: Vec::new(),
             }],
         };
 

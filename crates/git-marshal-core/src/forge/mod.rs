@@ -106,6 +106,14 @@ pub struct IssueComment {
     pub created_at: Timestamp,
 }
 
+/// A single comment within a pull request review thread.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewThreadComment {
+    pub id: u64,
+    pub author: String,
+    pub body: String,
+}
+
 /// A review thread on a pull request diff.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewThread {
@@ -113,6 +121,8 @@ pub struct ReviewThread {
     pub is_resolved: bool,
     pub path: Option<String>,
     pub line: Option<u32>,
+    #[serde(default)]
+    pub comments: Vec<ReviewThreadComment>,
 }
 
 /// Snapshot of a pull request returned by a [`Forge`].

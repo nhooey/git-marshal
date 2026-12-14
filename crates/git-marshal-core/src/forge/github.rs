@@ -13,7 +13,8 @@ use tokio::runtime::{Builder as RuntimeBuilder, Runtime};
 
 use crate::forge::{
     CheckConclusion, CheckRun, CreatePullRequest, Forge, ForgeError, IssueComment, MergeableState,
-    PullRequest, PullRequestState, RepoId, ReviewDecision, ReviewThread, UpdatePullRequest,
+    PullRequest, PullRequestState, RepoId, ReviewDecision, ReviewThread, ReviewThreadComment,
+    UpdatePullRequest,
 };
 use crate::stack::PrNumber;
 
@@ -46,6 +47,13 @@ query GetPullRequest($owner: String!, $name: String!, $number: Int!) {
           isResolved
           path
           line
+          comments(first: 50) {
+            nodes {
+              databaseId
+              body
+              author { login }
+            }
+          }
         }
       }
       commits(last: 1) {
@@ -451,6 +459,16 @@ struct GqlReviewThread {
     is_resolved: bool,
     path: Option<String>,
     line: Option<u32>,
+    #[serde(default)]
+    comments: Option<GqlConnection<GqlReviewThreadComment>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GqlReviewThreadComment {
+    database_id: Option<u64>,
+    body: String,
+    author: Option<GqlActor>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -506,11 +524,26 @@ fn convert_gql_pull_request(
         .nodes
         .into_iter()
         .flatten()
-        .map(|thread| ReviewThread {
-            id: thread.id,
-            is_resolved: thread.is_resolved,
-            path: thread.path,
-            line: thread.line,
+        .map(|thread| {
+            let thread_comments = thread
+                .comments
+                .into_iter()
+                .flat_map(|conn| conn.nodes.into_iter().flatten())
+                .map(|comment| ReviewThreadComment {
+                    id: comment.database_id.unwrap_or(0),
+                    author: comment
+                        .author
+                        .map_or_else(|| "ghost".to_owned(), |actor| actor.login),
+                    body: comment.body,
+                })
+                .collect();
+            ReviewThread {
+                id: thread.id,
+                is_resolved: thread.is_resolved,
+                path: thread.path,
+                line: thread.line,
+                comments: thread_comments,
+            }
         })
         .collect();
 
@@ -578,5 +611,37 @@ mod tests {
         assert!(!is_stale_connection_message("HTTP 401: Bad credentials"));
         assert!(!is_stale_connection_message("HTTP 502: Bad Gateway"));
         assert!(!is_stale_connection_message("API rate limit exceeded"));
+    }
+
+    #[test]
+    fn converts_gql_pull_request_with_and_without_review_thread_comments()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let repo = RepoId::parse("octocat/alpha")?;
+        let gql: GqlPullRequest = serde_json::from_str(include_str!(
+            "../../tests/fixtures/gql-pull-request-review-threads.json"
+        ))?;
+        let pr = convert_gql_pull_request(&repo, gql)?;
+        assert_eq!(pr.review_threads.len(), 2);
+        assert_eq!(pr.review_threads[0].id, "PRRT_1");
+        assert_eq!(pr.review_threads[0].path.as_deref(), Some("src/lib.rs"));
+        assert_eq!(pr.review_threads[0].line, Some(42));
+        assert_eq!(
+            pr.review_threads[0].comments,
+            vec![
+                ReviewThreadComment {
+                    id: 101,
+                    author: "alice".to_owned(),
+                    body: "Please rename this.".to_owned(),
+                },
+                ReviewThreadComment {
+                    id: 102,
+                    author: "ghost".to_owned(),
+                    body: "Done.".to_owned(),
+                },
+            ]
+        );
+        assert_eq!(pr.review_threads[1].id, "PRRT_2");
+        assert!(pr.review_threads[1].comments.is_empty());
+        Ok(())
     }
 }

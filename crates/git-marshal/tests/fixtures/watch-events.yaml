@@ -1,0 +1,425 @@
+scenarios:
+  - name: quiet-initial-suppresses-baseline-and-emits-subsequent-diffs
+    quiet_initial: true
+    polls:
+      - state: OPEN
+        checks:
+          - name: crate-tests
+            conclusion: PENDING
+      - state: OPEN
+        checks:
+          - name: crate-tests
+            conclusion: SUCCESS
+        comments:
+          - id: 1
+            author: nhooey
+            body: Looks good!
+    expected_events:
+      - event: check-changed
+        name: crate-tests
+        conclusion: SUCCESS
+      - event: comment-added
+        id: 1
+        author: nhooey
+        preview: Looks good!
+    expected_lines:
+      - "check: crate-tests -> Success"
+      - "comment #1 by @nhooey: Looks good!"
+
+  - name: initial-poll-emits-baseline-when-not-quiet
+    quiet_initial: false
+    polls:
+      - state: OPEN
+        checks:
+          - name: crate-tests
+            conclusion: PENDING
+    expected_events:
+      - event: state-changed
+        state: OPEN
+        is_draft: false
+      - event: check-changed
+        name: crate-tests
+        conclusion: PENDING
+    expected_lines:
+      - "state: Open (draft=false)"
+      - "check: crate-tests -> Pending"
+
+  - name: quiet-initial-emits-already-merged
+    quiet_initial: true
+    polls:
+      - state: MERGED
+        checks:
+          - name: crate-tests
+            conclusion: SUCCESS
+    expected_events:
+      - event: state-changed
+        state: MERGED
+        is_draft: false
+    expected_lines:
+      - "state: Merged (draft=false)"
+
+  - name: quiet-initial-emits-already-closed
+    quiet_initial: true
+    polls:
+      - state: CLOSED
+        checks:
+          - name: crate-tests
+            conclusion: FAILURE
+    expected_events:
+      - event: state-changed
+        state: CLOSED
+        is_draft: false
+    expected_lines:
+      - "state: Closed (draft=false)"
+
+  - name: quiet-initial-suppresses-all-new-non-terminal-fields
+    quiet_initial: true
+    polls:
+      - state: OPEN
+        base_ref: stack-parent
+        mergeable: CONFLICTING
+        review_decision: CHANGES_REQUESTED
+        checks:
+          - name: crate-tests
+            conclusion: FAILURE
+        comments:
+          - id: 1
+            author: alice
+            body: Note
+        review_threads:
+          - id: PRRT_1
+            is_resolved: false
+            path: src/main.rs
+            line: 12
+            comments:
+              - id: 50
+                author: alice
+                body: Fix this
+    expected_events: []
+    expected_lines: []
+
+  - name: mergeability-transitions-ignore-transient-unknown
+    quiet_initial: true
+    polls:
+      - state: OPEN
+        mergeable: MERGEABLE
+      - state: OPEN
+        mergeable: UNKNOWN
+      - state: OPEN
+        mergeable: MERGEABLE
+      - state: OPEN
+        mergeable: CONFLICTING
+      - state: OPEN
+        mergeable: UNKNOWN
+      - state: OPEN
+        mergeable: CONFLICTING
+      - state: OPEN
+        mergeable: MERGEABLE
+      - state: MERGED
+        mergeable: MERGEABLE
+    expected_events:
+      - event: mergeability-changed
+        mergeable: CONFLICTING
+      - event: mergeability-changed
+        mergeable: MERGEABLE
+      - event: state-changed
+        state: MERGED
+        is_draft: false
+    expected_lines:
+      - "mergeable: Conflicting"
+      - "mergeable: Mergeable"
+      - "state: Merged (draft=false)"
+
+  - name: initial-unknown-mergeability-settling-to-mergeable-is-silent
+    quiet_initial: true
+    polls:
+      - state: OPEN
+        mergeable: UNKNOWN
+      - state: OPEN
+        mergeable: MERGEABLE
+    expected_events: []
+    expected_lines: []
+
+  - name: initial-unknown-mergeability-settling-to-conflicting-emits
+    quiet_initial: true
+    polls:
+      - state: OPEN
+        mergeable: UNKNOWN
+      - state: OPEN
+        mergeable: CONFLICTING
+    expected_events:
+      - event: mergeability-changed
+        mergeable: CONFLICTING
+    expected_lines:
+      - "mergeable: Conflicting"
+
+  - name: review-threads-enriched-changes-and-comments
+    quiet_initial: true
+    polls:
+      - state: OPEN
+        review_threads: []
+      - state: OPEN
+        review_threads:
+          - id: PRRT_1
+            is_resolved: false
+            path: src/lib.rs
+            line: 42
+            comments:
+              - id: 101
+                author: alice
+                body: |-
+                  Please rename this.
+                  More detail.
+      - state: OPEN
+        review_threads:
+          - id: PRRT_1
+            is_resolved: false
+            path: src/lib.rs
+            line: 42
+            comments:
+              - id: 101
+                author: alice
+                body: |-
+                  Please rename this.
+                  More detail.
+              - id: 102
+                author: bob
+                body: Done!
+      - state: OPEN
+        review_threads:
+          - id: PRRT_1
+            is_resolved: false
+            path: src/lib.rs
+            line: 45
+            comments:
+              - id: 101
+                author: alice
+                body: |-
+                  Please rename this.
+                  More detail.
+              - id: 102
+                author: bob
+                body: Done!
+      - state: OPEN
+        review_threads:
+          - id: PRRT_1
+            is_resolved: true
+            path: src/lib.rs
+            line: 45
+            comments:
+              - id: 101
+                author: alice
+                body: |-
+                  Please rename this.
+                  More detail.
+              - id: 102
+                author: bob
+                body: Done!
+          - id: PRRT_2
+            is_resolved: false
+      - state: MERGED
+        review_threads:
+          - id: PRRT_1
+            is_resolved: true
+            path: src/lib.rs
+            line: 45
+            comments:
+              - id: 101
+                author: alice
+                body: |-
+                  Please rename this.
+                  More detail.
+              - id: 102
+                author: bob
+                body: Done!
+          - id: PRRT_2
+            is_resolved: false
+    expected_events:
+      - event: review-thread-changed
+        id: PRRT_1
+        path: src/lib.rs
+        line: 42
+        is_resolved: false
+      - event: review-thread-comment-added
+        thread_id: PRRT_1
+        comment_id: 101
+        path: src/lib.rs
+        line: 42
+        author: alice
+        preview: Please rename this.
+      - event: review-thread-comment-added
+        thread_id: PRRT_1
+        comment_id: 102
+        path: src/lib.rs
+        line: 42
+        author: bob
+        preview: Done!
+      - event: review-thread-changed
+        id: PRRT_1
+        path: src/lib.rs
+        line: 45
+        is_resolved: true
+      - event: review-thread-changed
+        id: PRRT_2
+        is_resolved: false
+      - event: state-changed
+        state: MERGED
+        is_draft: false
+    expected_lines:
+      - "thread PRRT_1 (src/lib.rs:42): resolved=false"
+      - "thread PRRT_1 (src/lib.rs:42) comment #101 by @alice: Please rename this."
+      - "thread PRRT_1 (src/lib.rs:42) comment #102 by @bob: Done!"
+      - "thread PRRT_1 (src/lib.rs:45): resolved=true"
+      - "thread PRRT_2: resolved=false"
+      - "state: Merged (draft=false)"
+
+  - name: review-decision-base-ref-and-comment-edits
+    quiet_initial: true
+    polls:
+      - state: OPEN
+        base_ref: stack-parent
+        comments:
+          - id: 10
+            author: alice
+            body: Initial note
+          - id: 11
+            author: bob
+            body: Unchanged note
+      - state: OPEN
+        base_ref: master
+        review_decision: APPROVED
+        comments:
+          - id: 10
+            author: alice
+            body: |-
+              Edited note
+              Second line
+          - id: 11
+            author: bob
+            body: Unchanged note
+          - id: 12
+            author: carol
+            body: Brand new
+      - state: OPEN
+        base_ref: master
+        review_decision: CHANGES_REQUESTED
+        comments:
+          - id: 10
+            author: alice
+            body: |-
+              Edited note
+              Second line
+          - id: 11
+            author: bob
+            body: Unchanged note
+          - id: 12
+            author: carol
+            body: Brand new
+    expected_events:
+      - event: base-ref-changed
+        previous: stack-parent
+        base_ref: master
+      - event: review-decision-changed
+        review_decision: APPROVED
+      - event: comment-edited
+        id: 10
+        author: alice
+        preview: Edited note
+      - event: comment-added
+        id: 12
+        author: carol
+        preview: Brand new
+      - event: review-decision-changed
+        review_decision: CHANGES_REQUESTED
+    expected_lines:
+      - "base: stack-parent -> master"
+      - "review: Approved"
+      - "comment #10 edited by @alice: Edited note"
+      - "comment #12 by @carol: Brand new"
+      - "review: ChangesRequested"
+
+format_cases:
+  - event:
+      event: base-ref-changed
+      previous: feat-a
+      base_ref: master
+    line: "base: feat-a -> master"
+    tag: base-ref-changed
+
+  - event:
+      event: mergeability-changed
+      mergeable: CONFLICTING
+    line: "mergeable: Conflicting"
+    tag: mergeability-changed
+
+  - event:
+      event: review-decision-changed
+      review_decision: APPROVED
+    line: "review: Approved"
+    tag: review-decision-changed
+
+  - event:
+      event: review-decision-changed
+      review_decision: null
+    line: "review: None"
+    tag: review-decision-changed
+
+  - event:
+      event: comment-edited
+      id: 7
+      author: alice
+      preview: Updated
+    line: "comment #7 edited by @alice: Updated"
+    tag: comment-edited
+
+  - event:
+      event: review-thread-changed
+      id: PRRT_1
+      path: src/lib.rs
+      line: 42
+      is_resolved: false
+    line: "thread PRRT_1 (src/lib.rs:42): resolved=false"
+    tag: review-thread-changed
+
+  - event:
+      event: review-thread-changed
+      id: PRRT_2
+      path: README.md
+      is_resolved: true
+    line: "thread PRRT_2 (README.md): resolved=true"
+    tag: review-thread-changed
+    omitted_json_fields:
+      - line
+
+  - event:
+      event: review-thread-changed
+      id: PRRT_3
+      is_resolved: true
+    line: "thread PRRT_3: resolved=true"
+    tag: review-thread-changed
+    omitted_json_fields:
+      - path
+      - line
+
+  - event:
+      event: review-thread-comment-added
+      thread_id: PRRT_1
+      comment_id: 101
+      path: src/lib.rs
+      line: 42
+      author: bob
+      preview: Looks good
+    line: "thread PRRT_1 (src/lib.rs:42) comment #101 by @bob: Looks good"
+    tag: review-thread-comment-added
+
+  - event:
+      event: review-thread-comment-added
+      thread_id: PRRT_3
+      comment_id: 102
+      author: bob
+      preview: General reply
+    line: "thread PRRT_3 comment #102 by @bob: General reply"
+    tag: review-thread-comment-added
+    omitted_json_fields:
+      - path
+      - line

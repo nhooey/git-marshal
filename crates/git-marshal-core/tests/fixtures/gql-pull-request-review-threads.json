@@ -1,0 +1,51 @@
+{
+  "number": 12,
+  "title": "Test PR",
+  "body": "Body",
+  "state": "OPEN",
+  "isDraft": false,
+  "headRefName": "feat",
+  "headRefOid": "deadbeef",
+  "baseRefName": "master",
+  "mergeable": "MERGEABLE",
+  "reviewDecision": "APPROVED",
+  "url": "https://github.com/octocat/alpha/pull/12",
+  "comments": {
+    "nodes": []
+  },
+  "reviewThreads": {
+    "nodes": [
+      {
+        "id": "PRRT_1",
+        "isResolved": false,
+        "path": "src/lib.rs",
+        "line": 42,
+        "comments": {
+          "nodes": [
+            {
+              "databaseId": 101,
+              "body": "Please rename this.",
+              "author": {
+                "login": "alice"
+              }
+            },
+            {
+              "databaseId": 102,
+              "body": "Done.",
+              "author": null
+            }
+          ]
+        }
+      },
+      {
+        "id": "PRRT_2",
+        "isResolved": true,
+        "path": null,
+        "line": null
+      }
+    ]
+  },
+  "commits": {
+    "nodes": []
+  }
+}
