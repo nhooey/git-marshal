@@ -3,6 +3,8 @@
 //! branch-name guard.
 
 pub mod branch_name;
+pub mod gitleaks;
+pub mod post_tool_use;
 pub mod pre_push;
 pub mod push_mode;
 pub mod restore;
@@ -13,6 +15,7 @@ use crate::body::guard::{
     GuardMode, denial_message, extract_hook_command, format_hook_ask_or_remind, format_hook_output,
 };
 use crate::guard::branch_name::{BranchListReader, evaluate_branch_name_guard};
+use crate::guard::gitleaks::{GuardDebugEntry, evaluate_gitleaks_guard};
 use crate::guard::pre_push::{NoiseCommitReader, evaluate_push_noise_guard};
 use crate::guard::push_mode::{PushModeDecision, PushModeEdge, evaluate_push_mode_guard};
 use crate::guard::restore::{StatusChecker, evaluate_restore_guard};
@@ -120,13 +123,174 @@ pub fn evaluate_guard_payload<S: StatusChecker, N: NoiseCommitReader>(
     )
 }
 
+/// Detailed result of evaluating a PreToolUse guard payload, including the
+/// structured debug-log entry (rule + decision) alongside any stdout JSON.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuardEvaluation {
+    pub output: Option<String>,
+    pub debug: Option<GuardDebugEntry>,
+}
+
+/// Evaluates a Claude Code or Antigravity PreToolUse hook JSON payload across
+/// all `git-marshal guard` rules and returns both stdout JSON and debug metadata.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit effect traits keep the core pure"
+)]
+#[must_use]
+pub fn evaluate_guard_payload_with_trace<
+    S: StatusChecker,
+    N: NoiseCommitReader,
+    P: PushModeEdge,
+    B: BranchListReader,
+>(
+    payload_json: &str,
+    mode: GuardMode,
+    base_cwd: &Path,
+    default_branch: Option<&str>,
+    status_checker: &S,
+    noise_reader: &N,
+    push_mode_edge: &P,
+    branch_reader: &B,
+) -> GuardEvaluation {
+    if mode == GuardMode::Off {
+        return GuardEvaluation {
+            output: None,
+            debug: None,
+        };
+    }
+
+    let Some(input) = extract_hook_command(payload_json) else {
+        return GuardEvaluation {
+            output: None,
+            debug: None,
+        };
+    };
+    let effective_cwd = input
+        .cwd
+        .as_deref()
+        .map_or_else(|| base_cwd.to_path_buf(), PathBuf::from);
+    let mode_decision = match mode {
+        GuardMode::Block => "deny",
+        GuardMode::Remind => "remind",
+        GuardMode::Off => "off",
+    };
+
+    if let Some(reason) = denial_message(&input.command_line, default_branch) {
+        return GuardEvaluation {
+            output: format_hook_output(mode, reason),
+            debug: Some(GuardDebugEntry::new(
+                input.harness,
+                mode_decision,
+                "pr-write-guard",
+                &effective_cwd,
+            )),
+        };
+    }
+
+    if let Some(reason) = evaluate_gitleaks_guard(&input.command_line) {
+        return GuardEvaluation {
+            output: format_hook_output(mode, reason),
+            debug: Some(GuardDebugEntry::new(
+                input.harness,
+                mode_decision,
+                "gitleaks-guard",
+                &effective_cwd,
+            )),
+        };
+    }
+
+    if let Some(reason) =
+        evaluate_restore_guard(&input.command_line, &effective_cwd, status_checker)
+    {
+        return GuardEvaluation {
+            output: format_hook_output(mode, reason),
+            debug: Some(GuardDebugEntry::new(
+                input.harness,
+                mode_decision,
+                "restore-guard",
+                &effective_cwd,
+            )),
+        };
+    }
+
+    match evaluate_push_mode_guard(&input.command_line, &effective_cwd, push_mode_edge) {
+        PushModeDecision::Block(reason) => {
+            return GuardEvaluation {
+                output: format_hook_output(mode, reason),
+                debug: Some(GuardDebugEntry::new(
+                    input.harness,
+                    mode_decision,
+                    "push-mode-guard",
+                    &effective_cwd,
+                )),
+            };
+        }
+        PushModeDecision::Ask(reason) => {
+            let decision = match input.harness {
+                crate::body::guard::HookHarness::ClaudeCode => "ask",
+                crate::body::guard::HookHarness::Antigravity => "remind",
+            };
+            return GuardEvaluation {
+                output: format_hook_ask_or_remind(input.harness, reason),
+                debug: Some(GuardDebugEntry::new(
+                    input.harness,
+                    decision,
+                    "push-mode-guard",
+                    &effective_cwd,
+                )),
+            };
+        }
+        PushModeDecision::Allow => {}
+    }
+
+    if let Some(reminder) =
+        evaluate_push_noise_guard(&input.command_line, &effective_cwd, noise_reader)
+    {
+        return GuardEvaluation {
+            output: format_hook_output(GuardMode::Remind, reminder),
+            debug: Some(GuardDebugEntry::new(
+                input.harness,
+                "remind",
+                "noise-commit-guard",
+                &effective_cwd,
+            )),
+        };
+    }
+
+    if let Some(reminder) =
+        evaluate_branch_name_guard(&input.command_line, &effective_cwd, branch_reader)
+    {
+        return GuardEvaluation {
+            output: format_hook_output(GuardMode::Remind, reminder),
+            debug: Some(GuardDebugEntry::new(
+                input.harness,
+                "remind",
+                "branch-name-guard",
+                &effective_cwd,
+            )),
+        };
+    }
+
+    GuardEvaluation {
+        output: None,
+        debug: Some(GuardDebugEntry::new(
+            input.harness,
+            "allow",
+            "none",
+            &effective_cwd,
+        )),
+    }
+}
+
 /// Evaluates a Claude Code or Antigravity PreToolUse hook JSON payload across
 /// all `git-marshal guard` rules:
 /// 1. Commit-mirrored PR write guard (`gh pr create/edit`, `gh api`).
-/// 2. Uncommitted-changes restore guard (`git restore`, `git checkout -- <paths>`).
-/// 3. Push-mode guard (`git push` against default branch / Mode 2 / Mode 3 / unset).
-/// 4. PreToolUse `git push` noise-commit reminder (`fixup!`/`squash!`/`amend!`).
-/// 5. Branch-name guard (`git switch -c`, `git checkout -b`, `git worktree add -b`, `git branch <name>`).
+/// 2. Secret-scan (`gitleaks`) / git hook bypass guard (`--no-verify`, `SKIP=gitleaks`).
+/// 3. Uncommitted-changes restore guard (`git restore`, `git checkout -- <paths>`).
+/// 4. Push-mode guard (`git push` against default branch / Mode 2 / Mode 3 / unset).
+/// 5. PreToolUse `git push` noise-commit reminder (`fixup!`/`squash!`/`amend!` and throwaway subjects).
+/// 6. Branch-name guard (`git switch -c`, `git checkout -b`, `git worktree add -b`, `git branch <name>`).
 #[expect(
     clippy::too_many_arguments,
     reason = "explicit effect traits keep the core pure"
@@ -147,43 +311,15 @@ pub fn evaluate_guard_payload_full<
     push_mode_edge: &P,
     branch_reader: &B,
 ) -> Option<String> {
-    if mode == GuardMode::Off {
-        return None;
-    }
-
-    let input = extract_hook_command(payload_json)?;
-    let effective_cwd = input
-        .cwd
-        .as_deref()
-        .map_or_else(|| base_cwd.to_path_buf(), PathBuf::from);
-
-    if let Some(reason) = denial_message(&input.command_line, default_branch) {
-        return format_hook_output(mode, reason);
-    }
-
-    if let Some(reason) =
-        evaluate_restore_guard(&input.command_line, &effective_cwd, status_checker)
-    {
-        return format_hook_output(mode, reason);
-    }
-
-    match evaluate_push_mode_guard(&input.command_line, &effective_cwd, push_mode_edge) {
-        PushModeDecision::Block(reason) => return format_hook_output(mode, reason),
-        PushModeDecision::Ask(reason) => return format_hook_ask_or_remind(input.harness, reason),
-        PushModeDecision::Allow => {}
-    }
-
-    if let Some(reminder) =
-        evaluate_push_noise_guard(&input.command_line, &effective_cwd, noise_reader)
-    {
-        return format_hook_output(GuardMode::Remind, reminder);
-    }
-
-    if let Some(reminder) =
-        evaluate_branch_name_guard(&input.command_line, &effective_cwd, branch_reader)
-    {
-        return format_hook_output(GuardMode::Remind, reminder);
-    }
-
-    None
+    evaluate_guard_payload_with_trace(
+        payload_json,
+        mode,
+        base_cwd,
+        default_branch,
+        status_checker,
+        noise_reader,
+        push_mode_edge,
+        branch_reader,
+    )
+    .output
 }

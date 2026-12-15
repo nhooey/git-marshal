@@ -2,6 +2,7 @@
 //! and PreToolUse `git push` in `git-marshal guard`.
 
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use git_marshal_core::commit::{CommitLintPolicy, CommitViolation, lint_commit_message};
 
@@ -64,6 +65,9 @@ pub struct LocalNoiseCommitReader;
 impl NoiseCommitReader for LocalNoiseCommitReader {
     fn read_unpushed_commits(&self, repo_dir: &Path) -> Result<Vec<(String, String)>, String> {
         let local = LocalRepo::discover(repo_dir).map_err(|err| err.to_string())?;
+        if let Ok(commits) = local.read_raw_commit_range("@{push}", "HEAD") {
+            return Ok(commits);
+        }
         if let Ok(commits) = local.read_raw_commit_range("@{upstream}", "HEAD") {
             return Ok(commits);
         }
@@ -111,10 +115,30 @@ pub fn detect_noise_commits(commits: &[(String, String)]) -> Vec<(String, Commit
         .collect()
 }
 
-/// Parses git's `pre-push` stdin lines (`<local ref> <local sha> <remote ref>
-/// <remote sha>`), skipping blank lines and branch deletions.
+/// Effect boundary for checking whether `ancestor` is an ancestor of `descendant`.
+pub trait AncestorChecker {
+    /// Returns `true` when `ancestor` is an ancestor of `descendant` in `repo_dir`.
+    fn is_ancestor(&self, repo_dir: &Path, ancestor: &str, descendant: &str) -> bool;
+}
+
+/// Production [`AncestorChecker`] backed by `git merge-base --is-ancestor`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GitAncestorChecker;
+
+impl AncestorChecker for GitAncestorChecker {
+    fn is_ancestor(&self, repo_dir: &Path, ancestor: &str, descendant: &str) -> bool {
+        Command::new("git")
+            .current_dir(repo_dir)
+            .args(["merge-base", "--is-ancestor", ancestor, descendant])
+            .output()
+            .is_ok_and(|out| out.status.success())
+    }
+}
+
+/// Parses all git `pre-push` stdin lines (`<local ref> <local sha> <remote ref>
+/// <remote sha>`), including branch deletions where `local_oid` is all-zeros.
 #[must_use]
-pub fn parse_pre_push_stdin(stdin_text: &str) -> Vec<PrePushRefUpdate> {
+pub fn parse_pre_push_stdin_all(stdin_text: &str) -> Vec<PrePushRefUpdate> {
     stdin_text
         .lines()
         .filter_map(|line| {
@@ -123,9 +147,6 @@ pub fn parse_pre_push_stdin(stdin_text: &str) -> Vec<PrePushRefUpdate> {
             let local_oid = parts.next()?.to_owned();
             let remote_ref = parts.next()?.to_owned();
             let remote_oid = parts.next()?.to_owned();
-            if is_zero_oid(&local_oid) {
-                return None;
-            }
             Some(PrePushRefUpdate {
                 local_ref,
                 local_oid,
@@ -134,6 +155,135 @@ pub fn parse_pre_push_stdin(stdin_text: &str) -> Vec<PrePushRefUpdate> {
             })
         })
         .collect()
+}
+
+/// Parses git's `pre-push` stdin lines (`<local ref> <local sha> <remote ref>
+/// <remote sha>`), skipping blank lines and branch deletions.
+#[must_use]
+pub fn parse_pre_push_stdin(stdin_text: &str) -> Vec<PrePushRefUpdate> {
+    parse_pre_push_stdin_all(stdin_text)
+        .into_iter()
+        .filter(|update| !is_zero_oid(&update.local_oid))
+        .collect()
+}
+
+/// Refuses deleting or non-fast-forward rewriting the remote's default branch
+/// (absorbing `git-skills/scripts/pre-push`).
+#[must_use]
+pub fn evaluate_default_branch_protection<A: AncestorChecker>(
+    repo_dir: &Path,
+    remote: &str,
+    updates: &[PrePushRefUpdate],
+    default_branch: Option<&str>,
+    checker: &A,
+) -> Vec<String> {
+    updates
+        .iter()
+        .filter_map(|update| {
+            let branch = update
+                .remote_ref
+                .strip_prefix("refs/heads/")
+                .unwrap_or(&update.remote_ref);
+            let is_default = match default_branch {
+                Some(expected) => branch == expected,
+                None => branch == "master" || branch == "main",
+            };
+            if !is_default {
+                return None;
+            }
+            if is_zero_oid(&update.local_oid) {
+                return Some(format!(
+                    "pre-push: refusing to delete {branch}, the default branch of {remote}"
+                ));
+            }
+            if is_zero_oid(&update.remote_oid) {
+                return None;
+            }
+            if !checker.is_ancestor(repo_dir, &update.remote_oid, &update.local_oid) {
+                return Some(format!(
+                    "pre-push: refusing to rewrite {branch}, the default branch of {remote}"
+                ));
+            }
+            None
+        })
+        .collect()
+}
+
+/// Returns `true` when `subject` matches the throwaway noise patterns from
+/// `detect-noise-commits.sh` (`fixup!`, `squash!`, `amend!`, `wip`, `oops`,
+/// `typo`, `fix typo`, `temp`, `tmp`, `test`, `asdf`, `stash`, `debug`,
+/// `revert me`, `do not merge`, or self-referential fixup phrases).
+#[must_use]
+pub fn is_throwaway_noise_subject(subject: &str) -> bool {
+    let lower = subject.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+
+    const EXACT_PREFIXES: &[&str] = &[
+        "fixup!",
+        "squash!",
+        "amend!",
+        "oops",
+        "typo",
+        "fix typo",
+        "asdf",
+        "stash",
+        "revert me",
+        "do not merge",
+    ];
+    if EXACT_PREFIXES
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+    {
+        return true;
+    }
+
+    const WORD_BOUNDARY_PREFIXES: &[&str] = &["wip", "temp", "tmp", "test", "debug"];
+    if WORD_BOUNDARY_PREFIXES.iter().any(|word| {
+        lower.strip_prefix(word).is_some_and(|rest| {
+            rest.is_empty()
+                || !rest
+                    .chars()
+                    .next()
+                    .is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+        })
+    }) {
+        return true;
+    }
+
+    const PHRASES: &[&str] = &[
+        "fix previous",
+        "fix the previous",
+        "fixing previous",
+        "fixing the previous",
+        "fix last",
+        "fix the last",
+        "fixing last",
+        "fixing the last",
+        "fix prior",
+        "fix the prior",
+        "fixing prior",
+        "fixing the prior",
+        "fix above",
+        "fix the above",
+        "fixing above",
+        "fixing the above",
+        "actually fix",
+        "actually work",
+        "actually compile",
+        "make it compile",
+        "make it work",
+        "make it build",
+        "made it compile",
+        "made it work",
+        "made it build",
+        "more fixes",
+        "more tweaks",
+        "minor fix",
+        "minor tweak",
+    ];
+    PHRASES.iter().any(|phrase| lower.contains(phrase))
 }
 
 /// Returns `true` when `oid` is an all-zero git object ID (used by `pre-push`
@@ -212,7 +362,7 @@ pub fn extract_git_push_targets(command_line: &str) -> Vec<GitPushTarget> {
 
 /// Evaluates PreToolUse `git push` commands in `command_line`, returning a
 /// reminder message when unpushed commits contain `fixup!`/`squash!`/`amend!`
-/// prefixes.
+/// prefixes or throwaway noise subjects (absorbing `detect-noise-commits.sh`).
 #[must_use]
 pub fn evaluate_push_noise_guard<N: NoiseCommitReader>(
     command_line: &str,
@@ -229,10 +379,38 @@ pub fn evaluate_push_noise_guard<N: NoiseCommitReader>(
         .flat_map(|target| {
             let repo_dir = resolve_repo_dir(base_cwd, &target.repo_dirs);
             let commits = reader.read_unpushed_commits(&repo_dir).unwrap_or_default();
-            detect_noise_commits(&commits)
+            let mut out: Vec<String> = detect_noise_commits(&commits)
                 .into_iter()
                 .map(|(short_sha, violation)| violation.format_skill_message_for_commit(&short_sha))
-                .collect::<Vec<_>>()
+                .collect();
+
+            let throwaway_subjects: Vec<String> = commits
+                .iter()
+                .filter_map(|(_, raw_message)| {
+                    let subject = raw_message.lines().next().unwrap_or("").trim();
+                    let lower = subject.to_ascii_lowercase();
+                    let is_fixup_prefix = lower.starts_with("fixup!")
+                        || lower.starts_with("squash!")
+                        || lower.starts_with("amend!");
+                    (!is_fixup_prefix && is_throwaway_noise_subject(subject))
+                        .then(|| format!("  - {subject}"))
+                })
+                .collect();
+
+            if !throwaway_subjects.is_empty() {
+                let count = throwaway_subjects.len();
+                let listed = throwaway_subjects.join("\n");
+                out.push(format!(
+                    "`git-hygiene-and-workflows`: {count} unpushed commit subject(s) look like throwaway noise:\n\n\
+                     {listed}\n\n\
+                     Consider squashing these into their parent (or amending forward) before pushing \
+                     — mark them `fixup` in `git rebase -i <base>`, or for a new follow-up use \
+                     `git commit --fixup=<sha>` + `git rebase --autosquash <base>`. \
+                     Preserve any real lesson in the surviving commit's body. This is a nudge, not a block; \
+                     keep a commit standalone if it is genuinely a separate concern."
+                ));
+            }
+            out
         })
         .collect();
 

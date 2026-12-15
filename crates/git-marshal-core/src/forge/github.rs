@@ -135,6 +135,47 @@ query ListOpenPullRequests($owner: String!, $name: String!) {
 }
 "#;
 
+const HAS_PULL_REQUEST_HISTORY_QUERY: &str = r#"
+query HasPullRequestHistory($owner: String!, $name: String!) {
+  repository(owner: $owner, name: $name) {
+    pullRequests(first: 1) {
+      totalCount
+    }
+  }
+}
+"#;
+
+const GET_PULL_REQUEST_NODE_ID_QUERY: &str = r#"
+query GetPullRequestNodeId($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      id
+      isDraft
+    }
+  }
+}
+"#;
+
+const CONVERT_PR_TO_DRAFT_MUTATION: &str = r#"
+mutation ConvertPullRequestToDraft($id: ID!) {
+  convertPullRequestToDraft(input: { pullRequestId: $id }) {
+    pullRequest {
+      id
+    }
+  }
+}
+"#;
+
+const MARK_PR_READY_FOR_REVIEW_MUTATION: &str = r#"
+mutation MarkPullRequestReadyForReview($id: ID!) {
+  markPullRequestReadyForReview(input: { pullRequestId: $id }) {
+    pullRequest {
+      id
+    }
+  }
+}
+"#;
+
 /// GitHub API client implementing [`Forge`] over REST (`octocrab`) and typed
 /// GraphQL (`graphql_client`).
 #[derive(Debug)]
@@ -211,6 +252,32 @@ impl GitHubForge {
             ForgeError::InvalidResponse("GraphQL response contained neither data nor errors".into())
         })
     }
+
+    fn execute_graphql_mutation<V, D>(&self, body: &QueryBody<V>) -> Result<D, ForgeError>
+    where
+        V: Serialize,
+        D: for<'de> Deserialize<'de>,
+    {
+        let response: GraphQlResponse<D> = self
+            .runtime
+            .block_on(self.client.graphql(body))
+            .map_err(map_octocrab_error)?;
+
+        if let Some(errors) = response.errors
+            && !errors.is_empty()
+        {
+            let joined = errors
+                .into_iter()
+                .map(|error| error.message)
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(ForgeError::GraphQl(joined));
+        }
+
+        response.data.ok_or_else(|| {
+            ForgeError::InvalidResponse("GraphQL response contained neither data nor errors".into())
+        })
+    }
 }
 
 impl Forge for GitHubForge {
@@ -260,6 +327,22 @@ impl Forge for GitHubForge {
             .flatten()
             .map(|node| convert_gql_pull_request(repo, node))
             .collect()
+    }
+
+    fn has_pull_request_history(&self, repo: &RepoId) -> Result<bool, ForgeError> {
+        let body = QueryBody {
+            variables: ListOpenPullRequestsVariables {
+                owner: repo.owner.clone(),
+                name: repo.name.clone(),
+            },
+            query: HAS_PULL_REQUEST_HISTORY_QUERY,
+            operation_name: "HasPullRequestHistory",
+        };
+        let data: HasPullRequestHistoryData = self.execute_graphql(&body)?;
+        let total = data
+            .repository
+            .map_or(0, |repository| repository.pull_requests.total_count);
+        Ok(total > 0)
     }
 
     fn create_pull_request(
@@ -313,6 +396,52 @@ impl Forge for GitHubForge {
         self.runtime
             .block_on(builder.send())
             .map_err(map_octocrab_error)?;
+
+        self.get_pull_request(repo, number)
+    }
+
+    fn set_pull_request_draft(
+        &mut self,
+        repo: &RepoId,
+        number: PrNumber,
+        is_draft: bool,
+    ) -> Result<PullRequest, ForgeError> {
+        let number_i64 = i64::try_from(number.get())
+            .map_err(|err| ForgeError::InvalidResponse(err.to_string()))?;
+        let lookup = QueryBody {
+            variables: GetPullRequestVariables {
+                owner: repo.owner.clone(),
+                name: repo.name.clone(),
+                number: number_i64,
+            },
+            query: GET_PULL_REQUEST_NODE_ID_QUERY,
+            operation_name: "GetPullRequestNodeId",
+        };
+        let data: GetPullRequestNodeIdData = self.execute_graphql(&lookup)?;
+        let node = data
+            .repository
+            .and_then(|repository| repository.pull_request)
+            .ok_or_else(|| ForgeError::NotFound {
+                repo: repo.clone(),
+                number,
+            })?;
+
+        if node.is_draft != is_draft {
+            let (query, operation_name) = if is_draft {
+                (CONVERT_PR_TO_DRAFT_MUTATION, "ConvertPullRequestToDraft")
+            } else {
+                (
+                    MARK_PR_READY_FOR_REVIEW_MUTATION,
+                    "MarkPullRequestReadyForReview",
+                )
+            };
+            let mutation = QueryBody {
+                variables: PullRequestIdVariables { id: node.id },
+                query,
+                operation_name,
+            };
+            let _: serde_json::Value = self.execute_graphql_mutation(&mutation)?;
+        }
 
         self.get_pull_request(repo, number)
     }
@@ -390,6 +519,46 @@ struct GetPullRequestVariables {
 struct ListOpenPullRequestsVariables {
     owner: String,
     name: String,
+}
+
+#[derive(Debug, Serialize)]
+struct PullRequestIdVariables {
+    id: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct HasPullRequestHistoryData {
+    repository: Option<HasPullRequestHistoryRepository>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HasPullRequestHistoryRepository {
+    pull_requests: GqlTotalCount,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GqlTotalCount {
+    total_count: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct GetPullRequestNodeIdData {
+    repository: Option<GetPullRequestNodeIdRepository>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GetPullRequestNodeIdRepository {
+    pull_request: Option<GqlPullRequestNodeId>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GqlPullRequestNodeId {
+    id: String,
+    is_draft: bool,
 }
 
 #[derive(Debug, Deserialize)]

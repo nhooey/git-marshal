@@ -1124,6 +1124,10 @@ mod tests {
             Ok(Vec::new())
         }
 
+        fn has_pull_request_history(&self, _repo: &RepoId) -> Result<bool, ForgeError> {
+            Ok(false)
+        }
+
         fn create_pull_request(
             &mut self,
             _repo: &RepoId,
@@ -1137,6 +1141,15 @@ mod tests {
             _repo: &RepoId,
             _number: PrNumber,
             _update: &UpdatePullRequest,
+        ) -> Result<PullRequest, ForgeError> {
+            Err(ForgeError::Api("unused in watch tests".to_owned()))
+        }
+
+        fn set_pull_request_draft(
+            &mut self,
+            _repo: &RepoId,
+            _number: PrNumber,
+            _is_draft: bool,
         ) -> Result<PullRequest, ForgeError> {
             Err(ForgeError::Api("unused in watch tests".to_owned()))
         }
@@ -1827,6 +1840,10 @@ mod tests {
             Ok(Vec::new())
         }
 
+        fn has_pull_request_history(&self, _repo: &RepoId) -> Result<bool, ForgeError> {
+            Ok(false)
+        }
+
         fn create_pull_request(
             &mut self,
             _repo: &RepoId,
@@ -1840,6 +1857,15 @@ mod tests {
             _repo: &RepoId,
             _number: PrNumber,
             _update: &UpdatePullRequest,
+        ) -> Result<PullRequest, ForgeError> {
+            Err(ForgeError::Api("unused in watch tests".to_owned()))
+        }
+
+        fn set_pull_request_draft(
+            &mut self,
+            _repo: &RepoId,
+            _number: PrNumber,
+            _is_draft: bool,
         ) -> Result<PullRequest, ForgeError> {
             Err(ForgeError::Api("unused in watch tests".to_owned()))
         }

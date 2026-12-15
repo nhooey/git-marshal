@@ -5,9 +5,13 @@ pub mod footer;
 pub mod plan;
 pub mod policy;
 
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
 use git_marshal_core::attribution;
 use git_marshal_core::forge::{
-    CreatePullRequest, Forge, ForgeError, PullRequest, RepoId, UpdatePullRequest,
+    CheckConclusion, CheckRun, CreatePullRequest, Forge, ForgeError, PullRequest, RepoId,
+    UpdatePullRequest,
 };
 use git_marshal_core::gfm;
 use git_marshal_core::stack::PrNumber;
@@ -86,6 +90,124 @@ pub enum SyncOutcome {
     },
 }
 
+/// Draft-state transition requested during `git-marshal sync`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DraftAction {
+    /// Preserve the existing PR's draft state (or open non-draft unless `draft: true`).
+    #[default]
+    Keep,
+    /// Open a new PR as draft, or convert an existing open PR to draft (WIP push).
+    Draft,
+    /// Mark an existing draft PR ready for review.
+    Ready,
+    /// Mark an existing draft PR ready for review only when all checks are green.
+    ReadyIfGreen,
+}
+
+/// Effect boundary for verifying or pushing the head branch on a git remote
+/// before creating a pull request (preventing raw HTTP 422 errors).
+pub trait RemoteBranchEdge {
+    /// Returns `true` when `refs/heads/<branch>` exists on `remote`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string when the remote cannot be queried.
+    fn remote_branch_exists(&self, remote: &str, branch: &str) -> Result<bool, String>;
+
+    /// Pushes `branch` to `remote` with `--set-upstream`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string when `git push` fails.
+    fn push_branch(&mut self, remote: &str, branch: &str) -> Result<(), String>;
+}
+
+/// Production [`RemoteBranchEdge`] invoking `git ls-remote` and `git push`.
+#[derive(Debug, Clone)]
+pub struct GitRemoteBranchEdge {
+    repo_dir: PathBuf,
+}
+
+impl GitRemoteBranchEdge {
+    /// Creates a [`GitRemoteBranchEdge`] operating in `repo_dir`.
+    #[must_use]
+    pub fn new(repo_dir: &Path) -> Self {
+        Self {
+            repo_dir: repo_dir.to_path_buf(),
+        }
+    }
+}
+
+impl RemoteBranchEdge for GitRemoteBranchEdge {
+    fn remote_branch_exists(&self, remote: &str, branch: &str) -> Result<bool, String> {
+        let ref_pattern = format!("refs/heads/{branch}");
+        let output = Command::new("git")
+            .current_dir(&self.repo_dir)
+            .args(["ls-remote", "--heads", remote, &ref_pattern])
+            .output()
+            .map_err(|err| format!("failed to run `git ls-remote`: {err}"))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+            return Err(format!("`git ls-remote {remote}` failed: {stderr}"));
+        }
+        Ok(!String::from_utf8_lossy(&output.stdout).trim().is_empty())
+    }
+
+    fn push_branch(&mut self, remote: &str, branch: &str) -> Result<(), String> {
+        let output = Command::new("git")
+            .current_dir(&self.repo_dir)
+            .args(["push", "--set-upstream", remote, branch])
+            .output()
+            .map_err(|err| format!("failed to run `git push`: {err}"))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+            return Err(format!(
+                "`git push --set-upstream {remote} {branch}` failed: {stderr}"
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// No-op [`RemoteBranchEdge`] assuming the remote branch already exists.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AssumeRemotePushed;
+
+impl RemoteBranchEdge for AssumeRemotePushed {
+    fn remote_branch_exists(&self, _remote: &str, _branch: &str) -> Result<bool, String> {
+        Ok(true)
+    }
+
+    fn push_branch(&mut self, _remote: &str, _branch: &str) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// Returns `Ok(())` if every check run in `checks` is green (`Success`,
+/// `Neutral`, or `Skipped`), or a human-readable summary of pending/failing
+/// checks otherwise.
+///
+/// # Errors
+///
+/// Returns a summary of non-green checks when any check has not passed.
+pub fn verify_checks_green(checks: &[CheckRun]) -> Result<(), String> {
+    let blocking: Vec<String> = checks
+        .iter()
+        .filter(|check| {
+            !matches!(
+                check.conclusion,
+                CheckConclusion::Success | CheckConclusion::Neutral | CheckConclusion::Skipped
+            )
+        })
+        .map(|check| format!("{} ({:?})", check.name, check.conclusion))
+        .collect();
+    if blocking.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("non-green checks: {}", blocking.join(", ")))
+    }
+}
+
 /// Typed errors for `render`, `check`, and `sync`.
 #[derive(Debug, Error)]
 pub enum SyncError {
@@ -95,6 +217,19 @@ pub enum SyncError {
     InvalidRange(String),
     #[error("{0}")]
     SingleCommitRefused(String),
+    #[error(
+        "head branch `{branch}` is not pushed to `{remote}` (creating a PR would fail with HTTP 422); \
+         push with `git push --set-upstream {remote} {branch}` or re-run `git-marshal sync --push`"
+    )]
+    HeadBranchNotPushed { branch: String, remote: String },
+    #[error("failed to auto-push `{branch}` to `{remote}`: {detail}")]
+    AutoPushFailed {
+        branch: String,
+        remote: String,
+        detail: String,
+    },
+    #[error("refused to mark {pr_number} ready for review: {detail}")]
+    ChecksNotGreen { pr_number: PrNumber, detail: String },
     #[error("pull request did not read back as sent after sync")]
     ReadBackMismatch,
     #[error(transparent)]
@@ -106,8 +241,11 @@ impl SyncError {
     #[must_use]
     pub const fn exit_code(&self) -> i32 {
         match self {
-            Self::ReadBackMismatch | Self::Forge(_) => 1,
-            Self::EmptyRange | Self::InvalidRange(_) => 2,
+            Self::ReadBackMismatch
+            | Self::AutoPushFailed { .. }
+            | Self::ChecksNotGreen { .. }
+            | Self::Forge(_) => 1,
+            Self::EmptyRange | Self::InvalidRange(_) | Self::HeadBranchNotPushed { .. } => 2,
             Self::SingleCommitRefused(_) => 4,
         }
     }
@@ -318,6 +456,26 @@ pub fn sync_pull_request<F: Forge>(
     forge: &mut F,
     request: &SyncRequest<'_>,
 ) -> Result<(SyncOutcome, Vec<String>), SyncError> {
+    let mut remote_edge = AssumeRemotePushed;
+    sync_pull_request_with_remote(forge, &mut remote_edge, request, false, DraftAction::Keep)
+}
+
+/// Renders the commit range and creates or updates the pull request on `forge`,
+/// enforcing the pre-push 422 guard via `remote_edge` and applying
+/// `draft_action` transitions (`--draft`, `--ready`, `--require-green`).
+///
+/// # Errors
+///
+/// Returns [`SyncError`] on invalid commit range, policy refusal, unpushed head
+/// branch, non-green checks on `--ready --require-green`, read-back mismatch,
+/// or forge API failure.
+pub fn sync_pull_request_with_remote<F: Forge, R: RemoteBranchEdge>(
+    forge: &mut F,
+    remote_edge: &mut R,
+    request: &SyncRequest<'_>,
+    auto_push: bool,
+    draft_action: DraftAction,
+) -> Result<(SyncOutcome, Vec<String>), SyncError> {
     let (rendered, warnings) = render_commits(
         request.commits,
         request.repo,
@@ -355,6 +513,26 @@ pub fn sync_pull_request<F: Forge>(
 
     match action {
         SyncAction::Create => {
+            if !remote_edge
+                .remote_branch_exists("origin", request.head_ref)
+                .unwrap_or(true)
+            {
+                if auto_push {
+                    remote_edge
+                        .push_branch("origin", request.head_ref)
+                        .map_err(|detail| SyncError::AutoPushFailed {
+                            branch: request.head_ref.to_owned(),
+                            remote: "origin".to_owned(),
+                            detail,
+                        })?;
+                } else {
+                    return Err(SyncError::HeadBranchNotPushed {
+                        branch: request.head_ref.to_owned(),
+                        remote: "origin".to_owned(),
+                    });
+                }
+            }
+            let is_draft = request.draft || matches!(draft_action, DraftAction::Draft);
             let created = forge.create_pull_request(
                 request.repo,
                 &CreatePullRequest {
@@ -362,7 +540,7 @@ pub fn sync_pull_request<F: Forge>(
                     body: rendered.body.clone(),
                     head_ref: request.head_ref.to_owned(),
                     base_ref: request.base_ref.to_owned(),
-                    is_draft: request.draft,
+                    is_draft,
                 },
             )?;
             verify_read_back(forge, request.repo, created.number, &rendered)?;
@@ -376,13 +554,25 @@ pub fn sync_pull_request<F: Forge>(
         }
         SyncAction::None => {
             let pr = existing.ok_or(SyncError::ReadBackMismatch)?;
-            Ok((
-                SyncOutcome::AlreadyInSync {
-                    pr_number: pr.number,
-                    html_url: pr.html_url,
-                },
-                warnings,
-            ))
+            let transitioned = apply_draft_transition(forge, request.repo, &pr, draft_action)?;
+            if transitioned {
+                Ok((
+                    SyncOutcome::Synced {
+                        pr_number: pr.number,
+                        html_url: pr.html_url,
+                        status: LiveBodyStatus::Untouched,
+                    },
+                    warnings,
+                ))
+            } else {
+                Ok((
+                    SyncOutcome::AlreadyInSync {
+                        pr_number: pr.number,
+                        html_url: pr.html_url,
+                    },
+                    warnings,
+                ))
+            }
         }
         SyncAction::Patch(status) => {
             let pr = existing.ok_or(SyncError::ReadBackMismatch)?;
@@ -396,6 +586,7 @@ pub fn sync_pull_request<F: Forge>(
                 },
             )?;
             verify_read_back(forge, request.repo, updated.number, &rendered)?;
+            let _ = apply_draft_transition(forge, request.repo, &updated, draft_action)?;
             Ok((
                 SyncOutcome::Synced {
                     pr_number: updated.number,
@@ -426,6 +617,45 @@ pub fn sync_pull_request<F: Forge>(
                 },
                 warnings,
             ))
+        }
+    }
+}
+
+fn apply_draft_transition<F: Forge>(
+    forge: &mut F,
+    repo: &RepoId,
+    pr: &PullRequest,
+    draft_action: DraftAction,
+) -> Result<bool, SyncError> {
+    match draft_action {
+        DraftAction::Keep => Ok(false),
+        DraftAction::Draft => {
+            if pr.is_draft {
+                Ok(false)
+            } else {
+                forge.set_pull_request_draft(repo, pr.number, true)?;
+                Ok(true)
+            }
+        }
+        DraftAction::Ready => {
+            if !pr.is_draft {
+                Ok(false)
+            } else {
+                forge.set_pull_request_draft(repo, pr.number, false)?;
+                Ok(true)
+            }
+        }
+        DraftAction::ReadyIfGreen => {
+            if !pr.is_draft {
+                Ok(false)
+            } else {
+                verify_checks_green(&pr.checks).map_err(|detail| SyncError::ChecksNotGreen {
+                    pr_number: pr.number,
+                    detail,
+                })?;
+                forge.set_pull_request_draft(repo, pr.number, false)?;
+                Ok(true)
+            }
         }
     }
 }

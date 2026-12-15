@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use git_marshal_core::forge::{Forge, RepoId};
 use git_marshal_core::push::{PushDefault, PushTarget, resolve_push_targets_with_tags};
 
 use crate::body::guard::{extract_simple_commands, strip_env_and_wrappers};
@@ -33,6 +34,108 @@ pub enum PushModeDecision {
     Allow,
     Ask(String),
     Block(String),
+}
+
+/// Result of probing repository PR history and current branch state to
+/// recommend an initial push workflow mode (absorbing `detect-push-mode.sh`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PushModeProbe {
+    pub branch: String,
+    pub pr_history: PrHistorySignal,
+    pub open_pr: OpenPrSignal,
+    pub recommended_mode: u8,
+}
+
+/// Whether the repository has any pull request history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrHistorySignal {
+    Yes,
+    No,
+    Unknown,
+}
+
+/// Whether the current branch has an open pull request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenPrSignal {
+    Number(u64),
+    None,
+    Unknown,
+}
+
+impl PushModeProbe {
+    /// Formats the probe output in the `KEY=value` contract of `detect-push-mode.sh`.
+    #[must_use]
+    pub fn format_key_value(&self) -> String {
+        let history = match self.pr_history {
+            PrHistorySignal::Yes => "yes",
+            PrHistorySignal::No => "no",
+            PrHistorySignal::Unknown => "unknown",
+        };
+        let open_pr = match self.open_pr {
+            OpenPrSignal::Number(num) => num.to_string(),
+            OpenPrSignal::None => "none".to_owned(),
+            OpenPrSignal::Unknown => "unknown".to_owned(),
+        };
+        format!(
+            "branch={}\npr_history={history}\nopen_pr={open_pr}\nrecommended_mode={}",
+            self.branch, self.recommended_mode
+        )
+    }
+}
+
+/// Probes push-mode recommendation signals using `branch`, `repo`, and optional
+/// `forge`. Falls back cleanly to `unknown` / `recommended_mode=2` when forge
+/// access is unavailable.
+#[must_use]
+pub fn probe_push_mode<F: Forge>(
+    branch: Option<&str>,
+    repo: Option<&RepoId>,
+    forge: Option<&F>,
+) -> PushModeProbe {
+    let branch_label = branch.unwrap_or("DETACHED").to_owned();
+    let (Some(repo_id), Some(forge_client)) = (repo, forge) else {
+        return PushModeProbe {
+            branch: branch_label,
+            pr_history: PrHistorySignal::Unknown,
+            open_pr: OpenPrSignal::Unknown,
+            recommended_mode: 2,
+        };
+    };
+
+    let Ok(has_history) = forge_client.has_pull_request_history(repo_id) else {
+        return PushModeProbe {
+            branch: branch_label,
+            pr_history: PrHistorySignal::Unknown,
+            open_pr: OpenPrSignal::Unknown,
+            recommended_mode: 2,
+        };
+    };
+
+    let (pr_history, recommended_mode) = if has_history {
+        (PrHistorySignal::Yes, 2)
+    } else {
+        (PrHistorySignal::No, 1)
+    };
+
+    let open_pr = match branch {
+        Some(head) => match forge_client.list_open_pull_requests(repo_id) {
+            Ok(prs) => prs
+                .into_iter()
+                .find(|pr| pr.head_ref == head)
+                .map_or(OpenPrSignal::None, |pr| {
+                    OpenPrSignal::Number(pr.number.get())
+                }),
+            Err(_) => OpenPrSignal::Unknown,
+        },
+        None => OpenPrSignal::None,
+    };
+
+    PushModeProbe {
+        branch: branch_label,
+        pr_history,
+        open_pr,
+        recommended_mode,
+    }
 }
 
 /// Decision returned by the push-mode guard for a `pre-push` hook.
