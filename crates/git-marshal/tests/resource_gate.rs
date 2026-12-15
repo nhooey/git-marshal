@@ -4,7 +4,8 @@ use std::ffi::OsStr;
 use std::path::Path;
 
 use git_marshal::resource_gate::{
-    RESOURCE_GATE_BIN, build_test_command_with_disable, find_in_path,
+    RESOURCE_GATE_BIN, build_test_command_with_disable, build_test_command_with_options,
+    find_in_path,
 };
 
 #[cfg(unix)]
@@ -143,5 +144,41 @@ fn build_test_command_wraps_passthrough_and_avoids_double_wrap()
 
     // Sanity check that `find_in_path` agrees on the empty PATH edge case.
     assert_eq!(find_in_path(RESOURCE_GATE_BIN, Some(OsStr::new(""))), None);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn build_test_command_preserves_task_epoch_across_invocations()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let bin_dir = dir.path().join("bin");
+    let work_dir = dir.path().join("work");
+    std::fs::create_dir_all(&bin_dir)?;
+    std::fs::create_dir_all(&work_dir)?;
+
+    let fake_gate = bin_dir.join(RESOURCE_GATE_BIN);
+    write_executable(
+        &fake_gate,
+        "#!/bin/sh\nif [ \"$1\" = \"run\" ] && [ \"$2\" = \"--\" ]; then\n  shift 2\n  exec \"$@\"\nfi\nexit 99\n",
+    )?;
+
+    let system_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_owned());
+    let path_with_gate = format!("{}:{system_path}", bin_dir.display());
+    let epoch = 1_700_000_777_888_u64;
+
+    for iter in 0..2 {
+        let out = build_test_command_with_options(
+            "printf '%s' \"$RESOURCE_GATE_TASK_EPOCH\"",
+            &work_dir,
+            Some(&path_with_gate),
+            false,
+            Some(epoch),
+        )
+        .output()?;
+        assert!(out.status.success(), "iteration {iter} failed");
+        assert_eq!(String::from_utf8(out.stdout)?, epoch.to_string());
+    }
+
     Ok(())
 }

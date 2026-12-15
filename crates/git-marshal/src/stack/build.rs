@@ -418,6 +418,7 @@ pub struct GitStackWorktreeEdge {
     repo_dir: PathBuf,
     _temp_dir: Option<TempDir>,
     worktree_dir: PathBuf,
+    task_epoch_ms: u64,
 }
 
 impl GitStackWorktreeEdge {
@@ -429,6 +430,7 @@ impl GitStackWorktreeEdge {
             repo_dir: repo_dir.into(),
             _temp_dir: None,
             worktree_dir: worktree_dir.into(),
+            task_epoch_ms: crate::resource_gate::resolve_run_task_epoch_ms(),
         }
     }
 
@@ -448,6 +450,7 @@ impl GitStackWorktreeEdge {
             repo_dir: repo_dir.into(),
             _temp_dir: Some(temp_dir),
             worktree_dir,
+            task_epoch_ms: crate::resource_gate::resolve_run_task_epoch_ms(),
         })
     }
 
@@ -470,6 +473,7 @@ impl GitStackWorktreeEdge {
             repo_dir: repo_dir.into(),
             _temp_dir: Some(temp_dir),
             worktree_dir,
+            task_epoch_ms: crate::resource_gate::resolve_run_task_epoch_ms(),
         })
     }
 
@@ -670,9 +674,14 @@ impl StackWorktreeEdge for GitStackWorktreeEdge {
     }
 
     fn run_test_command(&self, command: &str) -> Result<bool, StackBuildError> {
-        let status = crate::resource_gate::build_test_command(command, &self.worktree_dir, None)
-            .status()
-            .map_err(|err| StackBuildError::HookSpawn(err.to_string()))?;
+        let status = crate::resource_gate::build_test_command_with_epoch(
+            command,
+            &self.worktree_dir,
+            None,
+            self.task_epoch_ms,
+        )
+        .status()
+        .map_err(|err| StackBuildError::HookSpawn(err.to_string()))?;
         Ok(status.success())
     }
 }
