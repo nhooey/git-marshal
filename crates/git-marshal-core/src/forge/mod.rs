@@ -250,6 +250,14 @@ pub trait Forge {
     /// Returns a [`ForgeError`] on transport or API failure.
     fn list_open_pull_requests(&self, repo: &RepoId) -> Result<Vec<PullRequest>, ForgeError>;
 
+    /// Returns `true` if `repo` has at least one pull request in any state
+    /// (open, closed, or merged).
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] on transport or API failure.
+    fn has_pull_request_history(&self, repo: &RepoId) -> Result<bool, ForgeError>;
+
     /// Creates a new pull request.
     ///
     /// # Errors
@@ -271,6 +279,19 @@ pub trait Forge {
         repo: &RepoId,
         number: PrNumber,
         update: &UpdatePullRequest,
+    ) -> Result<PullRequest, ForgeError>;
+
+    /// Transitions an open pull request between draft (`is_draft = true`) and
+    /// ready-for-review (`is_draft = false`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ForgeError::NotFound`] or an API/GraphQL error.
+    fn set_pull_request_draft(
+        &mut self,
+        repo: &RepoId,
+        number: PrNumber,
+        is_draft: bool,
     ) -> Result<PullRequest, ForgeError>;
 
     /// Posts a comment on a pull request.
@@ -297,6 +318,11 @@ pub enum RecordedAction {
         repo: RepoId,
         number: PrNumber,
         update: UpdatePullRequest,
+    },
+    SetPullRequestDraft {
+        repo: RepoId,
+        number: PrNumber,
+        is_draft: bool,
     },
     AddComment {
         repo: RepoId,
@@ -369,6 +395,13 @@ impl Forge for FakeForge {
         Ok(open)
     }
 
+    fn has_pull_request_history(&self, repo: &RepoId) -> Result<bool, ForgeError> {
+        Ok(self
+            .pull_requests
+            .keys()
+            .any(|(pr_repo, _)| pr_repo == repo))
+    }
+
     fn create_pull_request(
         &mut self,
         repo: &RepoId,
@@ -431,6 +464,27 @@ impl Forge for FakeForge {
             repo: repo.clone(),
             number,
             update: update.clone(),
+        });
+        Ok(updated)
+    }
+
+    fn set_pull_request_draft(
+        &mut self,
+        repo: &RepoId,
+        number: PrNumber,
+        is_draft: bool,
+    ) -> Result<PullRequest, ForgeError> {
+        let existing = self.get_pull_request(repo, number)?;
+        let updated = PullRequest {
+            is_draft,
+            ..existing
+        };
+        self.pull_requests
+            .insert((repo.clone(), number), updated.clone());
+        self.actions.push(RecordedAction::SetPullRequestDraft {
+            repo: repo.clone(),
+            number,
+            is_draft,
         });
         Ok(updated)
     }

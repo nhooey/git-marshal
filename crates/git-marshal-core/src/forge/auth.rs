@@ -42,6 +42,19 @@ pub struct GitMarshalConfig {
     /// Ordered provider chains for each authentication capability.
     #[serde(default)]
     pub capabilities: CapabilitiesConfig,
+    /// Stack build defaults (`stack.on-lock-file`).
+    #[serde(default)]
+    pub stack: StackConfig,
+}
+
+/// Stack build configuration under top-level `stack:`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct StackConfig {
+    /// Default lock-file reconciliation command used by `git-marshal stack build`
+    /// when `--on-lock-file` is not passed on the CLI.
+    #[serde(default)]
+    pub on_lock_file: Option<String>,
 }
 
 /// Plugin settings under top-level `plugins:`.
@@ -166,6 +179,18 @@ impl GitMarshalConfig {
             return Err(GitMarshalAuthError::Validation(
                 "`plugins.secretspec.file` must not contain NUL bytes".to_owned(),
             ));
+        }
+        if let Some(ref on_lock_file) = self.stack.on_lock_file {
+            if on_lock_file.trim().is_empty() {
+                return Err(GitMarshalAuthError::Validation(
+                    "`stack.on-lock-file` must be non-empty when set".to_owned(),
+                ));
+            }
+            if on_lock_file.contains('\0') {
+                return Err(GitMarshalAuthError::Validation(
+                    "`stack.on-lock-file` must not contain NUL bytes".to_owned(),
+                ));
+            }
         }
 
         validate_chain(

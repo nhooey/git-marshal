@@ -29,3 +29,6 @@ capabilities:
     - secretspec
   command-elevator:
     - secretspec
+
+stack:
+  on-lock-file: null
