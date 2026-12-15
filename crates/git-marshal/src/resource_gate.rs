@@ -8,9 +8,13 @@
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Environment variable that disables automatic `resource-gate` wrapping.
 pub const RESOURCE_GATE_DISABLE_ENV: &str = "RESOURCE_GATE_DISABLE";
+
+/// Environment variable carrying the task start epoch in milliseconds since Unix epoch.
+pub const RESOURCE_GATE_TASK_EPOCH_ENV: &str = "RESOURCE_GATE_TASK_EPOCH";
 
 /// Executable name probed on `PATH`.
 pub const RESOURCE_GATE_BIN: &str = "resource-gate";
@@ -75,6 +79,32 @@ pub fn plan_test_command(
     }
 }
 
+/// Resolves a task epoch in milliseconds: inherits a valid positive integer
+/// from `inherited` when present, otherwise returns `fallback_ms`.
+#[must_use]
+pub fn resolve_task_epoch_ms(inherited: Option<&str>, fallback_ms: u64) -> u64 {
+    inherited
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .filter(|&ms| ms > 0)
+        .unwrap_or(fallback_ms)
+}
+
+/// Returns the current Unix timestamp in milliseconds.
+#[must_use]
+pub fn current_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |dur| dur.as_millis().min(u128::from(u64::MAX)) as u64)
+}
+
+/// Resolves the task epoch once for a run, inheriting `RESOURCE_GATE_TASK_EPOCH`
+/// if already set to a positive integer or stamping the current time otherwise.
+#[must_use]
+pub fn resolve_run_task_epoch_ms() -> u64 {
+    let inherited = std::env::var(RESOURCE_GATE_TASK_EPOCH_ENV).ok();
+    resolve_task_epoch_ms(inherited.as_deref(), current_epoch_ms())
+}
+
 /// Searches `path_var` for the first executable file named `binary`.
 #[must_use]
 pub fn find_in_path(binary: &str, path_var: Option<&OsStr>) -> Option<PathBuf> {
@@ -95,7 +125,32 @@ pub fn build_test_command(
     caller_path: Option<&str>,
 ) -> Command {
     let disabled = is_disabled_value(std::env::var(RESOURCE_GATE_DISABLE_ENV).ok().as_deref());
-    build_test_command_with_disable(command, worktree_dir, caller_path, disabled)
+    build_test_command_with_options(
+        command,
+        worktree_dir,
+        caller_path,
+        disabled,
+        Some(resolve_run_task_epoch_ms()),
+    )
+}
+
+/// Builds a `std::process::Command` preserving an explicit `task_epoch_ms`
+/// across repeated invocations (such as bisect iterations or stack builds).
+#[must_use]
+pub fn build_test_command_with_epoch(
+    command: &str,
+    worktree_dir: &Path,
+    caller_path: Option<&str>,
+    task_epoch_ms: u64,
+) -> Command {
+    let disabled = is_disabled_value(std::env::var(RESOURCE_GATE_DISABLE_ENV).ok().as_deref());
+    build_test_command_with_options(
+        command,
+        worktree_dir,
+        caller_path,
+        disabled,
+        Some(task_epoch_ms),
+    )
 }
 
 /// Builds a `std::process::Command` with an explicit `disabled` flag (avoiding
@@ -107,6 +162,19 @@ pub fn build_test_command_with_disable(
     caller_path: Option<&str>,
     disabled: bool,
 ) -> Command {
+    build_test_command_with_options(command, worktree_dir, caller_path, disabled, None)
+}
+
+/// Builds a `std::process::Command` with explicit `disabled` and optional
+/// `task_epoch_ms` propagation.
+#[must_use]
+pub fn build_test_command_with_options(
+    command: &str,
+    worktree_dir: &Path,
+    caller_path: Option<&str>,
+    disabled: bool,
+    task_epoch_ms: Option<u64>,
+) -> Command {
     let effective_path = caller_path
         .map(std::ffi::OsString::from)
         .or_else(|| std::env::var_os("PATH"));
@@ -117,6 +185,9 @@ pub fn build_test_command_with_disable(
     cmd.current_dir(worktree_dir).args(&invocation.args);
     if let Some(path) = caller_path {
         cmd.env("PATH", path);
+    }
+    if let Some(epoch_ms) = task_epoch_ms.filter(|&ms| ms > 0) {
+        cmd.env(RESOURCE_GATE_TASK_EPOCH_ENV, epoch_ms.to_string());
     }
     cmd
 }
@@ -292,5 +363,18 @@ mod tests {
         assert!(is_disabled_value(Some("true")));
         assert!(is_disabled_value(Some("TRUE")));
         assert!(is_disabled_value(Some("yes")));
+    }
+
+    #[test]
+    fn resolves_task_epoch_inheriting_valid_positive_value_or_falling_back() {
+        assert_eq!(
+            resolve_task_epoch_ms(Some("1700000123456"), 999),
+            1_700_000_123_456
+        );
+        assert_eq!(resolve_task_epoch_ms(Some(" 42 "), 999), 42);
+        assert_eq!(resolve_task_epoch_ms(None, 999), 999);
+        assert_eq!(resolve_task_epoch_ms(Some(""), 999), 999);
+        assert_eq!(resolve_task_epoch_ms(Some("0"), 999), 999);
+        assert_eq!(resolve_task_epoch_ms(Some("not-a-number"), 999), 999);
     }
 }

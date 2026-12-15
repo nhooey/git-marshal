@@ -531,6 +531,7 @@ pub struct GitWorktreeWorkspace {
     checkout: PathBuf,
     _temp_dir: TempDir,
     worktree_dir: PathBuf,
+    task_epoch_ms: u64,
 }
 
 impl GitWorktreeWorkspace {
@@ -554,10 +555,12 @@ impl GitWorktreeWorkspace {
             .tempdir_in(temp_root)
             .map_err(|err| TestRunnerError::Io(err.to_string()))?;
         let worktree_dir = temp_dir.path().join("wt");
+        let task_epoch_ms = crate::resource_gate::resolve_run_task_epoch_ms();
         Ok(Self {
             checkout: checkout.into(),
             _temp_dir: temp_dir,
             worktree_dir,
+            task_epoch_ms,
         })
     }
 
@@ -666,10 +669,14 @@ impl RepoTestWorkspace for GitWorktreeWorkspace {
         command: &str,
         caller_path: Option<&str>,
     ) -> Result<bool, TestRunnerError> {
-        let status =
-            crate::resource_gate::build_test_command(command, &self.worktree_dir, caller_path)
-                .status()
-                .map_err(|err| TestRunnerError::TestSpawn(err.to_string()))?;
+        let status = crate::resource_gate::build_test_command_with_epoch(
+            command,
+            &self.worktree_dir,
+            caller_path,
+            self.task_epoch_ms,
+        )
+        .status()
+        .map_err(|err| TestRunnerError::TestSpawn(err.to_string()))?;
         Ok(status.success())
     }
 
