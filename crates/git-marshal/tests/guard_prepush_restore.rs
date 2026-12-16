@@ -16,6 +16,7 @@ use git_marshal::guard::restore::{GitStatusChecker, StatusChecker, evaluate_rest
 fn read_fixture(name: &str) -> Result<String, Box<dyn std::error::Error>> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests")
+        .join("fixtures")
         .join("guard")
         .join(name);
     Ok(std::fs::read_to_string(path)?)

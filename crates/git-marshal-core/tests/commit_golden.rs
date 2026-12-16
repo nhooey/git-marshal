@@ -9,6 +9,7 @@ use git_marshal_core::commit::{
 fn fixture_dir(sub: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests")
+        .join("fixtures")
         .join("commit")
         .join(sub)
 }

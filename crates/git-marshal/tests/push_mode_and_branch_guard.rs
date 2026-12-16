@@ -18,6 +18,7 @@ use git_marshal_core::push::PushDefault;
 fn read_fixture(dir: &str, name: &str) -> Result<String, Box<dyn std::error::Error>> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests")
+        .join("fixtures")
         .join(dir)
         .join(name);
     Ok(std::fs::read_to_string(path)?)
