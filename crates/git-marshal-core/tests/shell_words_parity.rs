@@ -87,6 +87,7 @@ fn assert_command_matches(
 fn shell_words_matches_all_shared_library_parity_cases() -> Result<(), Box<dyn std::error::Error>> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests")
+        .join("fixtures")
         .join("shell_words")
         .join("cases.jsonl");
     let content = std::fs::read_to_string(&path)?;

@@ -73,13 +73,8 @@
             version = workspaceVersion;
             extraFilesets = [
               (lib.fileset.fileFilter (file: file.hasExt "yaml") ./crates)
-              ./crates/git-marshal-core/tests/commit
               ./crates/git-marshal-core/tests/fixtures
-              ./crates/git-marshal-core/tests/shell_words
-              ./crates/git-marshal/tests/branch_name
               ./crates/git-marshal/tests/fixtures
-              ./crates/git-marshal/tests/guard
-              ./crates/git-marshal/tests/push_mode
             ];
             nextestArgs = "--no-fail-fast";
             extraPackageArgs = {
