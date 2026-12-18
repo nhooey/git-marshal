@@ -196,6 +196,32 @@
         "type": "github"
       }
     },
+    "nix-dev-modules": {
+      "inputs": {
+        "flake-parts": [
+          "dev-flake-parts"
+        ],
+        "nixpkgs": [
+          "dev-nixpkgs"
+        ],
+        "systems": [
+          "dev-systems"
+        ]
+      },
+      "locked": {
+        "lastModified": 1797620287,
+        "narHash": "sha256-h67v6z/oNSXMPCwgWNayF0biBtmWphMgFlH26HfFHZo=",
+        "owner": "nhooey",
+        "repo": "nix-dev-modules",
+        "rev": "0a4d23fc54916d6eb9068093dcdee669e0ee0665",
+        "type": "github"
+      },
+      "original": {
+        "owner": "nhooey",
+        "repo": "nix-dev-modules",
+        "type": "github"
+      }
+    },
     "root": {
       "inputs": {
         "declarative-plans": "declarative-plans",
@@ -204,6 +230,7 @@
         "dev-systems": "dev-systems",
         "devshell": "devshell",
         "document-skills": "document-skills",
+        "nix-dev-modules": "nix-dev-modules",
         "treefmt-nix": "treefmt-nix"
       }
     },

@@ -7,6 +7,7 @@
   imports = [
     inputs.devshell.flakeModule
     inputs.treefmt-nix.flakeModule
+    inputs.nix-dev-modules.flakeModules.default
   ];
 
   perSystem =
@@ -56,65 +57,40 @@
             '';
       };
 
-      treefmt = {
-        projectRootFile = "flake.nix";
-        programs = {
-          nixfmt.enable = true;
-          rustfmt.enable = true;
+      nixDevModules = {
+        analysisShell = {
+          enable = true;
+          name = "git-marshal-analysis";
+          languages = [ "rust" ];
+          extraPackages = [
+            pkgs.cargo
+            pkgs.rustc
+          ];
+        };
+
+        treefmtPresets = {
+          enable = true;
+          markdown = false;
+          rust = true;
+          shell = false;
         };
       };
 
       # numtide/devshell installs its launcher as $DEVSHELL_DIR/bin/<name>,
       # so the name must not shadow `git-marshal`.
-      devshells = {
-        default = {
-          name = "git-marshal-dev";
-          packages = [
-            markdownSentencePerLinePkg
-            plansPkg
-            pkgs.babashka
-            pkgs.cargo
-            pkgs.cargo-nextest
-            pkgs.clippy
-            pkgs.git
-            pkgs.rustc
-            pkgs.rustfmt
-          ];
-        };
-
-        # Opt-in structural analysis shell kept separate from devshells.default
-        # so routine direnv activation stays lean.
-        analysis = {
-          name = "git-marshal-analysis";
-          motd = "git-marshal-analysis — run 'menu' to list commands.";
-          packages = [
-            pkgs.cargo
-            pkgs.rustc
-          ];
-          commands = [
-            # analysis
-            {
-              category = "analysis";
-              help = "Search code structurally by AST pattern";
-              package = pkgs.ast-grep;
-            }
-            {
-              category = "analysis";
-              help = "Detect unused Cargo dependencies";
-              package = pkgs.cargo-machete;
-            }
-            {
-              category = "analysis";
-              help = "Inspect Rust module trees and dependency graphs";
-              package = pkgs.cargo-modules;
-            }
-            {
-              category = "analysis";
-              help = "Explore Nix derivation and runtime closures";
-              package = pkgs.nix-tree;
-            }
-          ];
-        };
+      devshells.default = {
+        name = "git-marshal-dev";
+        packages = [
+          markdownSentencePerLinePkg
+          plansPkg
+          pkgs.babashka
+          pkgs.cargo
+          pkgs.cargo-nextest
+          pkgs.clippy
+          pkgs.git
+          pkgs.rustc
+          pkgs.rustfmt
+        ];
       };
     };
 }
