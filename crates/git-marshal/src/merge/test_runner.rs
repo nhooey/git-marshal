@@ -1010,9 +1010,18 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn multi_pr_unit_conflict_rolls_back_earlier_pr_and_excludes_unit()
-    -> Result<(), Box<dyn std::error::Error>> {
+    struct ChainAndSingleFixture {
+        pr1: PrRef,
+        pr2: PrRef,
+        pr3: PrRef,
+        repo: PlannedRepo,
+        plan: MergePlan,
+    }
+
+    fn chain_and_single_plan(
+        pr2_sha: &str,
+        pr2_outcome: PrOutcome,
+    ) -> Result<ChainAndSingleFixture, Box<dyn std::error::Error>> {
         let pr1 = PrRef::parse("owner/repo#1")?;
         let pr2 = PrRef::parse("owner/repo#2")?;
         let pr3 = PrRef::parse("owner/repo#3")?;
@@ -1051,11 +1060,24 @@ mod tests {
             edges: Vec::new(),
             pull_requests: vec![
                 planned_pr("owner/repo", 1, "sha-1", &pr1, PrOutcome::Ready),
-                planned_pr("owner/repo", 2, "sha-2", &pr1, PrOutcome::Ready),
+                planned_pr("owner/repo", 2, pr2_sha, &pr1, pr2_outcome),
                 planned_pr("owner/repo", 3, "sha-3", &pr3, PrOutcome::Ready),
             ],
             unlisted_pull_requests: Vec::new(),
         };
+        Ok(ChainAndSingleFixture {
+            pr1,
+            pr2,
+            pr3,
+            repo,
+            plan,
+        })
+    }
+
+    #[test]
+    fn multi_pr_unit_conflict_rolls_back_earlier_pr_and_excludes_unit()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fx = chain_and_single_plan("sha-2", PrOutcome::Ready)?;
 
         let mut ws = FakeWorkspace::new("base");
         ws.conflict_commits.insert("sha-2".to_owned());
@@ -1066,65 +1088,23 @@ mod tests {
             caller_path: None,
         };
         let result =
-            run_repository_combined_test(&repo, &plan, &BTreeSet::new(), &config, &mut ws)?;
+            run_repository_combined_test(&fx.repo, &fx.plan, &BTreeSet::new(), &config, &mut ws)?;
 
         assert_eq!(ws.reset_to_commits, vec!["base".to_owned()]);
         assert_eq!(ws.merged_commits, vec!["sha-3".to_owned()]);
         assert_eq!(result.test, RepoTestStatus::Passed);
-        assert_eq!(result.combined, vec![pr3.clone()]);
+        assert_eq!(result.combined, vec![fx.pr3.clone()]);
         assert_eq!(result.tested_heads.len(), 1);
-        assert_eq!(result.tested_heads[0].pull_request, pr3);
+        assert_eq!(result.tested_heads[0].pull_request, fx.pr3);
         assert_eq!(result.conflicts.len(), 1);
-        assert_eq!(result.conflicts[0].pull_request, pr2);
-        assert_eq!(result.conflicts[0].unit, Some(pr1));
+        assert_eq!(result.conflicts[0].pull_request, fx.pr2);
+        assert_eq!(result.conflicts[0].unit, Some(fx.pr1));
         Ok(())
     }
 
     #[test]
     fn bisection_skips_non_ready_prs_in_below_cut() -> Result<(), Box<dyn std::error::Error>> {
-        let pr1 = PrRef::parse("owner/repo#1")?;
-        let pr2 = PrRef::parse("owner/repo#2")?;
-        let pr3 = PrRef::parse("owner/repo#3")?;
-
-        let repo = PlannedRepo {
-            repository: "owner/repo".to_owned(),
-            default_branch: Some("master".to_owned()),
-            default_tip: Some("base".to_owned()),
-            checkout: Some("/tmp/repo".to_owned()),
-            checkout_error: None,
-            units: vec![pr1.clone(), pr3.clone()],
-        };
-        let plan = MergePlan {
-            owner: "owner".to_owned(),
-            repositories: vec![repo.clone()],
-            units: vec![
-                Unit {
-                    unit: pr1.clone(),
-                    kind: UnitKind::Chain,
-                    repository: "owner/repo".to_owned(),
-                    stack_id: None,
-                    pull_requests: vec![pr1.clone(), pr2.clone()],
-                    cut_at: None,
-                    below_cut: vec![pr1.clone(), pr2.clone()],
-                },
-                Unit {
-                    unit: pr3.clone(),
-                    kind: UnitKind::Single,
-                    repository: "owner/repo".to_owned(),
-                    stack_id: None,
-                    pull_requests: vec![pr3.clone()],
-                    cut_at: None,
-                    below_cut: vec![pr3.clone()],
-                },
-            ],
-            edges: Vec::new(),
-            pull_requests: vec![
-                planned_pr("owner/repo", 1, "sha-1", &pr1, PrOutcome::Ready),
-                planned_pr("owner/repo", 2, "sha-waits", &pr1, PrOutcome::Waits),
-                planned_pr("owner/repo", 3, "sha-3", &pr3, PrOutcome::Ready),
-            ],
-            unlisted_pull_requests: Vec::new(),
-        };
+        let fx = chain_and_single_plan("sha-waits", PrOutcome::Waits)?;
 
         let mut ws = FakeWorkspace::new("base");
         ws.failing_commit_sets
@@ -1136,11 +1116,11 @@ mod tests {
             caller_path: None,
         };
         let result =
-            run_repository_combined_test(&repo, &plan, &BTreeSet::new(), &config, &mut ws)?;
+            run_repository_combined_test(&fx.repo, &fx.plan, &BTreeSet::new(), &config, &mut ws)?;
 
         assert_eq!(result.test, RepoTestStatus::Failed);
         assert_eq!(result.test_failed.len(), 1);
-        assert_eq!(result.test_failed[0].unit, pr3);
+        assert_eq!(result.test_failed[0].unit, fx.pr3);
         assert!(
             !ws.all_merge_attempts.iter().any(|sha| sha == "sha-waits"),
             "bisection must not attempt to merge non-Ready PRs"

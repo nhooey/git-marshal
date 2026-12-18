@@ -1,9 +1,13 @@
 #![forbid(unsafe_code)]
 
+mod common;
+#[path = "common/guard_fakes.rs"]
+mod guard_fakes;
+
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use clap::Parser as _;
+use common::run_git;
 use git_marshal::body::guard::{GuardMode, mode_from_preferences};
 use git_marshal::cli::Cli;
 use git_marshal::guard::evaluate_guard_payload;
@@ -11,7 +15,8 @@ use git_marshal::guard::pre_push::{
     LocalNoiseCommitReader, NoiseCommitReader, PrePushRefUpdate, evaluate_pre_push,
     parse_pre_push_stdin,
 };
-use git_marshal::guard::restore::{GitStatusChecker, StatusChecker, evaluate_restore_guard};
+use git_marshal::guard::restore::{GitStatusChecker, evaluate_restore_guard};
+use guard_fakes::{FakeNoiseReader, FakeStatusChecker};
 
 fn read_fixture(name: &str) -> Result<String, Box<dyn std::error::Error>> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -22,52 +27,6 @@ fn read_fixture(name: &str) -> Result<String, Box<dyn std::error::Error>> {
     Ok(std::fs::read_to_string(path)?)
 }
 
-struct FakeStatusChecker {
-    bytes: Vec<u8>,
-}
-
-impl StatusChecker for FakeStatusChecker {
-    fn porcelain_status(&self, _repo_dir: &Path, _paths: &[String]) -> Result<Vec<u8>, String> {
-        Ok(self.bytes.clone())
-    }
-}
-
-struct FakeNoiseReader {
-    commits: Vec<(String, String)>,
-}
-
-impl NoiseCommitReader for FakeNoiseReader {
-    fn read_unpushed_commits(&self, _repo_dir: &Path) -> Result<Vec<(String, String)>, String> {
-        Ok(self.commits.clone())
-    }
-
-    fn read_range_commits(
-        &self,
-        _repo_dir: &Path,
-        _base_rev: &str,
-        _head_rev: &str,
-    ) -> Result<Vec<(String, String)>, String> {
-        Ok(self.commits.clone())
-    }
-}
-
-fn run_git(dir: &Path, args: &[&str]) -> Result<(), Box<dyn std::error::Error>> {
-    let status = Command::new("git")
-        .current_dir(dir)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_AUTHOR_NAME", "Test")
-        .env("GIT_AUTHOR_EMAIL", "test@example.com")
-        .env("GIT_COMMITTER_NAME", "Test")
-        .env("GIT_COMMITTER_EMAIL", "test@example.com")
-        .args(args)
-        .status()?;
-    if !status.success() {
-        return Err(format!("git {args:?} failed").into());
-    }
-    Ok(())
-}
-
 #[test]
 fn dual_vocabulary_claude_and_antigravity_payloads_and_modes()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -75,10 +34,8 @@ fn dual_vocabulary_claude_and_antigravity_payloads_and_modes()
     let antigravity = read_fixture("antigravity-gh-pr-create-fill.json")?;
     let non_shell = read_fixture("antigravity-non-shell.json")?;
 
-    let clean_status = FakeStatusChecker { bytes: Vec::new() };
-    let no_noise = FakeNoiseReader {
-        commits: Vec::new(),
-    };
+    let clean_status = FakeStatusChecker::clean();
+    let no_noise = FakeNoiseReader::empty();
     let cwd = Path::new(".");
 
     for payload in [&claude, &antigravity] {
