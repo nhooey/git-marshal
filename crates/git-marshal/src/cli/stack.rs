@@ -13,8 +13,8 @@ use crate::cli::common::{
 use crate::git::LocalRepo;
 use crate::stack::build::{GitStackWorktreeEdge, StackBuildConfig, StackBuildOutcome, build_stack};
 use crate::stack::model::{
-    RECOVERABLE_STOP_EXIT_CODE, StackJournalEvent, StackPlanFile, render_status_markdown,
-    replay_stack_journal,
+    RECOVERABLE_STOP_EXIT_CODE, StackJournalEvent, StackJournalState, StackPlanFile,
+    render_status_markdown, replay_stack_journal,
 };
 use crate::stack::publish::{
     CliStackPublishEdge, StackPublishError, StackPublishRequest, publish_stack,
@@ -127,6 +127,24 @@ pub(crate) fn run_stack(action: StackCommand, auth_overrides: &CliAuthOverrides)
     }
 }
 
+struct LoadedStackRun {
+    plan: StackPlanFile,
+    journal: JournalFile<StackJournalEvent>,
+    prior_state: StackJournalState,
+}
+
+fn load_stack_run(plan_path: &Path, journal_path: &Path) -> Result<LoadedStackRun, String> {
+    let plan = read_stack_plan(plan_path)?;
+    let journal: JournalFile<StackJournalEvent> = JournalFile::new(journal_path);
+    let prior_entries = journal.read_all().map_err(|err| err.to_string())?.entries;
+    let prior_state = replay_stack_journal(&prior_entries);
+    Ok(LoadedStackRun {
+        plan,
+        journal,
+        prior_state,
+    })
+}
+
 fn run_stack_build(
     plan_path: &Path,
     journal_path: &Path,
@@ -136,23 +154,13 @@ fn run_stack_build(
     on_lock_file: Option<&str>,
     auth_overrides: &CliAuthOverrides,
 ) -> i32 {
-    let plan = match read_stack_plan(plan_path) {
-        Ok(plan) => plan,
+    let mut loaded = match load_stack_run(plan_path, journal_path) {
+        Ok(loaded) => loaded,
         Err(msg) => {
             eprintln!("{msg}");
             return 2;
         }
     };
-
-    let mut journal: JournalFile<StackJournalEvent> = JournalFile::new(journal_path);
-    let prior_entries = match journal.read_all() {
-        Ok(read) => read.entries,
-        Err(err) => {
-            eprintln!("{err}");
-            return 2;
-        }
-    };
-    let prior_state = replay_stack_journal(&prior_entries);
 
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let effective_on_lock_file = match on_lock_file {
@@ -163,7 +171,7 @@ fn run_stack_build(
                 .and_then(|local| local.workdir().map(Path::to_path_buf))
                 .unwrap_or_else(|| cwd.clone());
             match load_config_xdg(None, Some(&repo_root), &auth_overrides.cli_sets) {
-                Ok(loaded) => loaded.value.stack.on_lock_file,
+                Ok(cfg) => cfg.value.stack.on_lock_file,
                 Err(err) => {
                     eprintln!("{err}");
                     return 2;
@@ -190,9 +198,9 @@ fn run_stack_build(
     };
 
     match build_stack(
-        &plan,
-        &prior_state,
-        &mut journal,
+        &loaded.plan,
+        &loaded.prior_state,
+        &mut loaded.journal,
         &mut edge,
         &config,
         Timestamp::now(),
@@ -231,23 +239,13 @@ fn run_stack_publish(
             return 2;
         }
     };
-    let plan = match read_stack_plan(plan_path) {
-        Ok(plan) => plan,
+    let mut loaded = match load_stack_run(plan_path, journal_path) {
+        Ok(loaded) => loaded,
         Err(msg) => {
             eprintln!("{msg}");
             return 2;
         }
     };
-
-    let mut journal: JournalFile<StackJournalEvent> = JournalFile::new(journal_path);
-    let prior_entries = match journal.read_all() {
-        Ok(read) => read.entries,
-        Err(err) => {
-            eprintln!("{err}");
-            return 2;
-        }
-    };
-    let prior_state = replay_stack_journal(&prior_entries);
 
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let local = match LocalRepo::discover(&cwd) {
@@ -277,11 +275,11 @@ fn run_stack_publish(
     match publish_stack(
         &mut forge,
         &mut edge,
-        &mut journal,
+        &mut loaded.journal,
         &StackPublishRequest {
             repo: &repo,
-            plan: &plan,
-            prior_state: &prior_state,
+            plan: &loaded.plan,
+            prior_state: &loaded.prior_state,
             backup_dir: &backups,
             render_opts: &render_opts,
             single_commit_policy: &policy,
@@ -315,23 +313,17 @@ fn run_stack_publish(
 }
 
 fn run_stack_status(plan_path: &Path, journal_path: &Path) -> i32 {
-    let plan = match read_stack_plan(plan_path) {
-        Ok(plan) => plan,
+    let loaded = match load_stack_run(plan_path, journal_path) {
+        Ok(loaded) => loaded,
         Err(msg) => {
             eprintln!("{msg}");
             return 2;
         }
     };
-    let journal: JournalFile<StackJournalEvent> = JournalFile::new(journal_path);
-    let entries = match journal.read_all() {
-        Ok(read) => read.entries,
-        Err(err) => {
-            eprintln!("{err}");
-            return 2;
-        }
-    };
-    let state = replay_stack_journal(&entries);
-    println!("{}", render_status_markdown(&plan, &state));
+    println!(
+        "{}",
+        render_status_markdown(&loaded.plan, &loaded.prior_state)
+    );
     0
 }
 

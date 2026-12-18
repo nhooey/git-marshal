@@ -801,43 +801,21 @@ mod tests {
         Ok(())
     }
 
-    struct FakeProbe {
-        files: std::collections::BTreeMap<PathBuf, String>,
-    }
-
-    impl Probe for FakeProbe {
-        fn read_to_string(&self, path: &Path) -> Option<String> {
-            self.files.get(path).cloned()
-        }
-
-        fn is_file(&self, path: &Path) -> bool {
-            self.files.contains_key(path)
-        }
-
-        fn is_socket(&self, _path: &Path) -> bool {
-            false
-        }
-
-        fn command_on_path(&self, _program: &str) -> bool {
-            true
-        }
-    }
-
     #[test]
     fn merge_train_auth_separates_read_and_elevated_merge_profiles()
     -> Result<(), Box<dyn std::error::Error>> {
+        use cli_auth_traits::testing::MemoryProbe;
         use git_marshal_core::forge::auth::{GitMarshalConfig, ManifestSource};
 
         let runtime = AuthRuntime::from_config(&GitMarshalConfig::default(), false)?;
         let home = PathBuf::from("/example/home");
         let user_file = home.join(".config/secretspec/github.toml");
-        let probe = FakeProbe {
-            files: std::collections::BTreeMap::from([(
+        let probe = MemoryProbe::new()
+            .with_file(
                 user_file.clone(),
-                "[profiles.pull-request-merge]\nGITHUB_TOKEN = {}\n[profiles.custom-merge]\nGITHUB_TOKEN = {}\n"
-                    .to_owned(),
-            )]),
-        };
+                "[profiles.pull-request-merge]\nGITHUB_TOKEN = {}\n[profiles.custom-merge]\nGITHUB_TOKEN = {}\n",
+            )
+            .with_command("secretspec");
         let env = AuthEnv {
             vars: std::collections::BTreeMap::from([(
                 "GH_TOKEN".to_owned(),
@@ -941,18 +919,19 @@ mod tests {
     #[test]
     fn merge_auth_preflight_rejects_unrelated_secretspec_and_malformed_project_config()
     -> Result<(), Box<dyn std::error::Error>> {
+        use cli_auth_traits::testing::MemoryProbe;
         use git_marshal_core::forge::auth::GitMarshalConfig;
 
         let dir = tempfile::tempdir()?;
         let runtime = AuthRuntime::from_config(&GitMarshalConfig::default(), false)?;
 
         // Unrelated project secretspec.toml (omits merge profile / GITHUB_TOKEN) must fail.
-        let unrelated_probe = FakeProbe {
-            files: std::collections::BTreeMap::from([(
+        let unrelated_probe = MemoryProbe::new()
+            .with_file(
                 dir.path().join("secretspec.toml"),
-                "[profiles.default]\nDATABASE_URL = {}\n".to_owned(),
-            )]),
-        };
+                "[profiles.default]\nDATABASE_URL = {}\n",
+            )
+            .with_command("secretspec");
         let unrelated_env = AuthEnv {
             project_root: Some(dir.path().to_path_buf()),
             ..AuthEnv::default()
@@ -965,12 +944,9 @@ mod tests {
         // Auto-discovered user manifest that omits `[profiles.pull-request-merge].GITHUB_TOKEN` must fail.
         let home = PathBuf::from("/example/home");
         let user_manifest = home.join(".config/secretspec/github.toml");
-        let missing_merge_probe = FakeProbe {
-            files: std::collections::BTreeMap::from([(
-                user_manifest,
-                "[profiles.default]\nGITHUB_TOKEN = {}\n".to_owned(),
-            )]),
-        };
+        let missing_merge_probe = MemoryProbe::new()
+            .with_file(user_manifest, "[profiles.default]\nGITHUB_TOKEN = {}\n")
+            .with_command("secretspec");
         let user_env = AuthEnv {
             home: Some(home),
             ..AuthEnv::default()

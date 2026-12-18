@@ -746,71 +746,10 @@ impl Effects for ProcessEffects {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
-
+    use cli_auth_traits::testing::{EffectEvent, FakeEffects};
     use secrecy::ExposeSecret;
 
     use super::*;
-
-    #[derive(Default)]
-    struct FakeEffects {
-        files: BTreeMap<PathBuf, String>,
-        commands_on_path: BTreeSet<String>,
-        responses: BTreeMap<String, String>,
-        events: Vec<String>,
-        cache: BTreeMap<Plan, SecretString>,
-    }
-
-    impl Probe for FakeEffects {
-        fn read_to_string(&self, path: &Path) -> Option<String> {
-            self.files.get(path).cloned()
-        }
-
-        fn is_file(&self, path: &Path) -> bool {
-            self.files.contains_key(path)
-        }
-
-        fn is_socket(&self, _path: &Path) -> bool {
-            false
-        }
-
-        fn command_on_path(&self, program: &str) -> bool {
-            self.commands_on_path.contains(program)
-        }
-    }
-
-    impl Effects for FakeEffects {
-        fn capture(&mut self, cmd: &CommandSpec) -> Result<SecretString, AuthError> {
-            let args: Vec<String> = cmd
-                .args
-                .iter()
-                .map(|a| a.to_string_lossy().into_owned())
-                .collect();
-            let key = format!("{} {}", cmd.program.to_string_lossy(), args.join(" "));
-            self.events.push(format!("capture:{key}"));
-            if let Some(value) = self.responses.get(&key) {
-                Ok(SecretString::from(value.clone()))
-            } else {
-                Err(AuthError::Failed {
-                    program: cmd.program.to_string_lossy().into_owned(),
-                    exit: "1".to_owned(),
-                    stderr: format!("unexpected command: {key}"),
-                })
-            }
-        }
-
-        fn notice(&mut self, line: &str) {
-            self.events.push(format!("notice:{line}"));
-        }
-
-        fn cached(&mut self, plan: &Plan) -> Option<SecretString> {
-            self.cache.get(plan).cloned()
-        }
-
-        fn remember(&mut self, plan: &Plan, secret: &SecretString) {
-            self.cache.insert(plan.clone(), secret.clone());
-        }
-    }
 
     fn default_config() -> Result<GitMarshalConfig, GitMarshalAuthError> {
         let env = BTreeMap::new();
@@ -928,10 +867,9 @@ mod tests {
         let runtime = AuthRuntime::from_config(&cfg, false)?;
         let project_root = PathBuf::from("/repo");
         let manifest = project_root.join("secretspec.toml");
-        let mut fx = FakeEffects::default();
-        fx.files.insert(
-            manifest.clone(),
-            "[profiles.pull-request-merge]\nGITHUB_TOKEN = {}\n".to_owned(),
+        let fx = FakeEffects::new().with_file(
+            manifest,
+            "[profiles.pull-request-merge]\nGITHUB_TOKEN = {}\n",
         );
         let auth_env = AuthEnv {
             vars: BTreeMap::from([("GH_TOKEN".to_owned(), "everyday-token".to_owned())]),
@@ -960,16 +898,9 @@ mod tests {
         let project_root = PathBuf::from("/repo");
         let manifest = project_root.join("secretspec.toml");
 
-        let mut fx = FakeEffects::default();
-        fx.files.insert(
-            manifest.clone(),
-            "[profiles.default]\nGITHUB_TOKEN = {}\n".to_owned(),
-        );
-        fx.responses.insert(
-            "secretspec get --file /repo/secretspec.toml --profile default --reason sync PR GITHUB_TOKEN"
-                .to_owned(),
-            "resolved-secret-123\n".to_owned(),
-        );
+        let mut fx = FakeEffects::new()
+            .with_file(manifest, "[profiles.default]\nGITHUB_TOKEN = {}\n")
+            .with_capture_ok("resolved-secret-123\n");
 
         let auth_env = AuthEnv {
             vars: BTreeMap::from([("GH_TOKEN".to_owned(), "credentinel-placeholder".to_owned())]),
@@ -991,8 +922,24 @@ mod tests {
 
         // Transparency notice MUST appear before `secretspec get` capture!
         assert_eq!(fx.events.len(), 2);
-        assert!(fx.events[0].starts_with("notice:auth: reading GITHUB_TOKEN via secretspec"));
-        assert!(fx.events[1].starts_with("capture:secretspec get"));
+        assert!(matches!(
+            &fx.events[0],
+            EffectEvent::Notice(line) if line.starts_with("auth: reading GITHUB_TOKEN via secretspec")
+        ));
+        assert_eq!(
+            fx.events[1],
+            EffectEvent::Capture(vec![
+                "secretspec".to_owned(),
+                "get".to_owned(),
+                "--file".to_owned(),
+                "/repo/secretspec.toml".to_owned(),
+                "--profile".to_owned(),
+                "default".to_owned(),
+                "--reason".to_owned(),
+                "sync PR".to_owned(),
+                "GITHUB_TOKEN".to_owned(),
+            ])
+        );
 
         // Second call with equal plan hits memoization and does NOT re-run `secretspec get`!
         let transport = runtime.open_http_transport(&req, &auth_env, &mut fx)?;

@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+#[path = "common/guard_fakes.rs"]
+mod guard_fakes;
+
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::Command;
@@ -14,13 +17,12 @@ use git_marshal::guard::post_tool_use::{
     parse_post_tool_use_payload,
 };
 use git_marshal::guard::pre_push::{
-    AncestorChecker, NoiseCommitReader, PrePushRefUpdate, evaluate_default_branch_protection,
+    AncestorChecker, PrePushRefUpdate, evaluate_default_branch_protection,
     is_throwaway_noise_subject, parse_pre_push_stdin_all,
 };
 use git_marshal::guard::push_mode::{
     LocalPushContext, OpenPrSignal, PrHistorySignal, PushMode, PushModeEdge, probe_push_mode,
 };
-use git_marshal::guard::restore::StatusChecker;
 use git_marshal::guard::{evaluate_guard_payload, evaluate_guard_payload_with_trace};
 use git_marshal::sync::policy::{RangeCommit, SingleCommitPolicy};
 use git_marshal::sync::{
@@ -35,30 +37,7 @@ use git_marshal_core::forge::{
     PullRequestState, RecordedAction, RepoId,
 };
 use git_marshal_core::stack::PrNumber;
-
-struct CleanStatus;
-impl StatusChecker for CleanStatus {
-    fn porcelain_status(&self, _repo_dir: &Path, _paths: &[String]) -> Result<Vec<u8>, String> {
-        Ok(Vec::new())
-    }
-}
-
-struct FakeNoise {
-    commits: Vec<(String, String)>,
-}
-impl NoiseCommitReader for FakeNoise {
-    fn read_unpushed_commits(&self, _repo_dir: &Path) -> Result<Vec<(String, String)>, String> {
-        Ok(self.commits.clone())
-    }
-    fn read_range_commits(
-        &self,
-        _repo_dir: &Path,
-        _base_rev: &str,
-        _head_rev: &str,
-    ) -> Result<Vec<(String, String)>, String> {
-        Ok(self.commits.clone())
-    }
-}
+use guard_fakes::{FakeNoiseReader, FakeStatusChecker};
 
 struct AllowPushEdge;
 impl PushModeEdge for AllowPushEdge {
@@ -380,7 +359,7 @@ fn guard_detects_throwaway_noise_gitleaks_bypass_and_writes_debug_log()
         );
     }
 
-    let noise_reader = FakeNoise {
+    let noise_reader = FakeNoiseReader {
         commits: vec![("abc1234567".to_owned(), "wip: half baked".to_owned())],
     };
     for payload in [
@@ -392,7 +371,7 @@ fn guard_detects_throwaway_noise_gitleaks_bypass_and_writes_debug_log()
             GuardMode::Block,
             Path::new("."),
             Some("master"),
-            &CleanStatus,
+            &FakeStatusChecker::clean(),
             &noise_reader,
         )
         .ok_or("expected noise reminder")?;
@@ -401,9 +380,7 @@ fn guard_detects_throwaway_noise_gitleaks_bypass_and_writes_debug_log()
     }
 
     // `gitleaks` / hook-bypass guard for both Claude Code and Antigravity.
-    let no_noise = FakeNoise {
-        commits: Vec::new(),
-    };
+    let no_noise = FakeNoiseReader::empty();
     for payload in [
         r#"{"tool_name":"Bash","tool_input":{"command":"git commit --no-verify -m 'Skip'"}}"#,
         r#"{"tool_name":"run_command","tool_input":{"CommandLine":"SKIP=gitleaks git commit -m 'Skip'"}}"#,
@@ -414,7 +391,7 @@ fn guard_detects_throwaway_noise_gitleaks_bypass_and_writes_debug_log()
             GuardMode::Block,
             Path::new("."),
             Some("master"),
-            &CleanStatus,
+            &FakeStatusChecker::clean(),
             &no_noise,
             &AllowPushEdge,
             &EmptyBranches,
@@ -436,7 +413,7 @@ fn guard_detects_throwaway_noise_gitleaks_bypass_and_writes_debug_log()
         GuardMode::Block,
         Path::new("."),
         Some("master"),
-        &CleanStatus,
+        &FakeStatusChecker::clean(),
         &no_noise,
         &AllowPushEdge,
         &EmptyBranches,

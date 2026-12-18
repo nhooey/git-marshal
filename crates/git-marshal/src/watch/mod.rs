@@ -1068,8 +1068,13 @@ mod tests {
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
+    enum MockWatchBackend {
+        PerTarget(BTreeMap<(RepoId, PrNumber), VecDeque<PullRequest>>),
+        Sequence(VecDeque<Result<PullRequest, ForgeError>>),
+    }
+
     struct SequenceForge {
-        queues: RefCell<BTreeMap<(RepoId, PrNumber), VecDeque<PullRequest>>>,
+        backend: RefCell<MockWatchBackend>,
         polls: RefCell<Vec<WatchTarget>>,
     }
 
@@ -1080,13 +1085,24 @@ mod tests {
                 .map(|(target, prs)| ((target.repo, target.number), VecDeque::from(prs)))
                 .collect();
             Self {
-                queues: RefCell::new(map),
+                backend: RefCell::new(MockWatchBackend::PerTarget(map)),
+                polls: RefCell::new(Vec::new()),
+            }
+        }
+
+        fn faulty(outcomes: Vec<Result<PullRequest, ForgeError>>) -> Self {
+            Self {
+                backend: RefCell::new(MockWatchBackend::Sequence(VecDeque::from(outcomes))),
                 polls: RefCell::new(Vec::new()),
             }
         }
 
         fn polled_targets(&self) -> Vec<WatchTarget> {
             self.polls.borrow().clone()
+        }
+
+        fn call_count(&self) -> usize {
+            self.polls.borrow().len()
         }
     }
 
@@ -1100,23 +1116,32 @@ mod tests {
                 repo: repo.clone(),
                 number,
             });
-            let mut queues = self.queues.borrow_mut();
-            let Some(queue) = queues.get_mut(&(repo.clone(), number)) else {
-                return Err(ForgeError::NotFound {
-                    repo: repo.clone(),
-                    number,
-                });
-            };
-            if queue.len() > 1 {
-                queue.pop_front().ok_or_else(|| ForgeError::NotFound {
-                    repo: repo.clone(),
-                    number,
-                })
-            } else {
-                queue.front().cloned().ok_or_else(|| ForgeError::NotFound {
-                    repo: repo.clone(),
-                    number,
-                })
+            match &mut *self.backend.borrow_mut() {
+                MockWatchBackend::PerTarget(queues) => {
+                    let Some(queue) = queues.get_mut(&(repo.clone(), number)) else {
+                        return Err(ForgeError::NotFound {
+                            repo: repo.clone(),
+                            number,
+                        });
+                    };
+                    if queue.len() > 1 {
+                        queue.pop_front().ok_or_else(|| ForgeError::NotFound {
+                            repo: repo.clone(),
+                            number,
+                        })
+                    } else {
+                        queue.front().cloned().ok_or_else(|| ForgeError::NotFound {
+                            repo: repo.clone(),
+                            number,
+                        })
+                    }
+                }
+                MockWatchBackend::Sequence(outcomes) => outcomes.pop_front().unwrap_or_else(|| {
+                    Err(ForgeError::NotFound {
+                        repo: repo.clone(),
+                        number,
+                    })
+                }),
             }
         }
 
@@ -1604,6 +1629,27 @@ mod tests {
         Ok(())
     }
 
+    fn poll_quiet_exit_on_event(
+        forge: &SequenceForge,
+        targets: &[WatchTarget],
+    ) -> Result<(WatchOutcome, Vec<(WatchTarget, WatchEvent)>), ForgeError> {
+        let mut emitted = Vec::new();
+        let outcome = poll_pull_requests(
+            forge,
+            targets,
+            WatchOptions {
+                quiet_initial: true,
+                exit_on_event: true,
+                max_polls: Some(10),
+                interval_secs: 0,
+                timeout_secs: None,
+                verbose: false,
+            },
+            |target, event| emitted.push((target.clone(), event.clone())),
+        )?;
+        Ok((outcome, emitted))
+    }
+
     #[test]
     fn exit_on_event_ignores_quiet_baseline_and_exits_on_first_event() -> TestResult {
         let pr_a = parse_watch_target("octocat/alpha#1", None)?;
@@ -1630,20 +1676,7 @@ mod tests {
             ),
         ]);
 
-        let mut emitted = Vec::new();
-        let outcome = poll_pull_requests(
-            &forge,
-            &[pr_a.clone(), pr_b.clone()],
-            WatchOptions {
-                quiet_initial: true,
-                exit_on_event: true,
-                max_polls: Some(10),
-                interval_secs: 0,
-                timeout_secs: None,
-                verbose: false,
-            },
-            |target, event| emitted.push((target.clone(), event.clone())),
-        )?;
+        let (outcome, emitted) = poll_quiet_exit_on_event(&forge, &[pr_a.clone(), pr_b.clone()])?;
         assert_eq!(outcome.stop_reason, WatchStopReason::EventEmitted);
         assert_eq!(outcome.exit_code(), 0);
 
@@ -1689,20 +1722,7 @@ mod tests {
             ),
         ]);
 
-        let mut emitted = Vec::new();
-        let outcome = poll_pull_requests(
-            &forge,
-            &[pr_a.clone(), pr_b],
-            WatchOptions {
-                quiet_initial: true,
-                exit_on_event: true,
-                max_polls: Some(10),
-                interval_secs: 0,
-                timeout_secs: None,
-                verbose: false,
-            },
-            |target, event| emitted.push((target.clone(), event.clone())),
-        )?;
+        let (outcome, emitted) = poll_quiet_exit_on_event(&forge, &[pr_a.clone(), pr_b])?;
         assert_eq!(outcome.stop_reason, WatchStopReason::EventEmitted);
         assert_eq!(outcome.exit_code(), 0);
 
@@ -1803,81 +1823,37 @@ mod tests {
         Ok(())
     }
 
-    struct FaultyForge {
-        outcomes: RefCell<VecDeque<Result<PullRequest, ForgeError>>>,
-        calls: RefCell<usize>,
+    struct RecordedWatchRun {
+        outcome: WatchOutcome,
+        events: Vec<WatchEvent>,
+        warnings: Vec<String>,
+        sleeps: Vec<Duration>,
     }
 
-    impl FaultyForge {
-        fn new(outcomes: Vec<Result<PullRequest, ForgeError>>) -> Self {
-            Self {
-                outcomes: RefCell::new(VecDeque::from(outcomes)),
-                calls: RefCell::new(0),
-            }
-        }
-
-        fn call_count(&self) -> usize {
-            *self.calls.borrow()
-        }
-    }
-
-    impl Forge for FaultyForge {
-        fn get_pull_request(
-            &self,
-            repo: &RepoId,
-            number: PrNumber,
-        ) -> Result<PullRequest, ForgeError> {
-            *self.calls.borrow_mut() += 1;
-            self.outcomes.borrow_mut().pop_front().unwrap_or_else(|| {
-                Err(ForgeError::NotFound {
-                    repo: repo.clone(),
-                    number,
-                })
-            })
-        }
-
-        fn list_open_pull_requests(&self, _repo: &RepoId) -> Result<Vec<PullRequest>, ForgeError> {
-            Ok(Vec::new())
-        }
-
-        fn has_pull_request_history(&self, _repo: &RepoId) -> Result<bool, ForgeError> {
-            Ok(false)
-        }
-
-        fn create_pull_request(
-            &mut self,
-            _repo: &RepoId,
-            _request: &CreatePullRequest,
-        ) -> Result<PullRequest, ForgeError> {
-            Err(ForgeError::Api("unused in watch tests".to_owned()))
-        }
-
-        fn update_pull_request(
-            &mut self,
-            _repo: &RepoId,
-            _number: PrNumber,
-            _update: &UpdatePullRequest,
-        ) -> Result<PullRequest, ForgeError> {
-            Err(ForgeError::Api("unused in watch tests".to_owned()))
-        }
-
-        fn set_pull_request_draft(
-            &mut self,
-            _repo: &RepoId,
-            _number: PrNumber,
-            _is_draft: bool,
-        ) -> Result<PullRequest, ForgeError> {
-            Err(ForgeError::Api("unused in watch tests".to_owned()))
-        }
-
-        fn add_comment(
-            &mut self,
-            _repo: &RepoId,
-            _number: PrNumber,
-            _body: &str,
-        ) -> Result<IssueComment, ForgeError> {
-            Err(ForgeError::Api("unused in watch tests".to_owned()))
-        }
+    fn run_faulty_watch(
+        forge: &SequenceForge,
+        target: &WatchTarget,
+        options: WatchOptions,
+        retry_policy: RetryPolicy,
+    ) -> Result<RecordedWatchRun, ForgeError> {
+        let mut events = Vec::new();
+        let mut warnings = Vec::new();
+        let mut sleeps = Vec::new();
+        let outcome = poll_pull_requests_with_hooks(
+            forge,
+            std::slice::from_ref(target),
+            options,
+            retry_policy,
+            |_target, event| events.push(event.clone()),
+            |warning| warnings.push(warning.to_owned()),
+            |delay| sleeps.push(delay),
+        )?;
+        Ok(RecordedWatchRun {
+            outcome,
+            events,
+            warnings,
+            sleeps,
+        })
     }
 
     #[test]
@@ -1901,10 +1877,33 @@ mod tests {
         assert_eq!(zero.backoff_delay(1), Duration::ZERO);
     }
 
+    fn assert_recovered_merge(run: &RecordedWatchRun, target: &WatchTarget) {
+        assert_eq!(
+            run.outcome
+                .snapshots
+                .get(target)
+                .map(|snapshot| snapshot.state),
+            Some(PullRequestState::Merged)
+        );
+        assert_eq!(
+            run.events,
+            vec![
+                WatchEvent::StateChanged {
+                    state: PullRequestState::Merged,
+                    is_draft: false,
+                },
+                WatchEvent::CheckChanged {
+                    name: "crate-tests".to_owned(),
+                    conclusion: CheckConclusion::Success,
+                },
+            ]
+        );
+    }
+
     #[test]
     fn poll_recovers_from_transient_graphql_error_with_warning_and_backoff() -> TestResult {
         let target = parse_watch_target("octocat/alpha#12", None)?;
-        let forge = FaultyForge::new(vec![
+        let forge = SequenceForge::faulty(vec![
             Ok(make_pr(
                 &target,
                 PullRequestState::Open,
@@ -1921,13 +1920,9 @@ mod tests {
             )),
         ]);
 
-        let mut events = Vec::new();
-        let mut warnings = Vec::new();
-        let mut sleeps = Vec::new();
-
-        let outcome = poll_pull_requests_with_hooks(
+        let run = run_faulty_watch(
             &forge,
-            std::slice::from_ref(&target),
+            &target,
             WatchOptions {
                 quiet_initial: true,
                 exit_on_event: false,
@@ -1941,52 +1936,33 @@ mod tests {
                 initial_backoff_secs: 1,
                 max_backoff_secs: 10,
             },
-            |_target, event| events.push(event.clone()),
-            |warning| warnings.push(warning.to_owned()),
-            |delay| sleeps.push(delay),
         )?;
-        let snapshots = outcome.snapshots;
-
         assert_eq!(forge.call_count(), 4);
-        assert_eq!(
-            snapshots.get(&target).map(|snapshot| snapshot.state),
-            Some(PullRequestState::Merged)
-        );
-        assert_eq!(
-            events,
-            vec![
-                WatchEvent::StateChanged {
-                    state: PullRequestState::Merged,
-                    is_draft: false,
-                },
-                WatchEvent::CheckChanged {
-                    name: "crate-tests".to_owned(),
-                    conclusion: CheckConclusion::Success,
-                },
-            ]
-        );
+        assert_recovered_merge(&run, &target);
         // 30s between poll 0 and poll 1, then 1s and 2s exponential backoff retries.
         assert_eq!(
-            sleeps,
+            run.sleeps,
             vec![
                 Duration::from_secs(30),
                 Duration::from_secs(1),
                 Duration::from_secs(2),
             ]
         );
-        assert_eq!(warnings.len(), 2);
-        assert!(warnings[0].contains("octocat/alpha#12"));
-        assert!(warnings[0].contains("retry 1/3 in 1s"));
-        assert!(warnings[0].contains("A query attribute must be specified and must be a string."));
-        assert!(warnings[1].contains("retry 2/3 in 2s"));
-        assert!(warnings[1].contains("HTTP 502: Bad Gateway"));
+        assert_eq!(run.warnings.len(), 2);
+        assert!(run.warnings[0].contains("octocat/alpha#12"));
+        assert!(run.warnings[0].contains("retry 1/3 in 1s"));
+        assert!(
+            run.warnings[0].contains("A query attribute must be specified and must be a string.")
+        );
+        assert!(run.warnings[1].contains("retry 2/3 in 2s"));
+        assert!(run.warnings[1].contains("HTTP 502: Bad Gateway"));
         Ok(())
     }
 
     #[test]
     fn poll_resets_consecutive_error_count_after_success() -> TestResult {
         let target = parse_watch_target("octocat/alpha#15", None)?;
-        let forge = FaultyForge::new(vec![
+        let forge = SequenceForge::faulty(vec![
             Err(ForgeError::GraphQl(
                 "A query attribute must be specified and must be a string.".to_owned(),
             )),
@@ -2005,13 +1981,9 @@ mod tests {
             )),
         ]);
 
-        let mut events = Vec::new();
-        let mut warnings = Vec::new();
-        let mut sleeps = Vec::new();
-
-        let outcome = poll_pull_requests_with_hooks(
+        let run = run_faulty_watch(
             &forge,
-            std::slice::from_ref(&target),
+            &target,
             WatchOptions {
                 quiet_initial: true,
                 exit_on_event: true,
@@ -2025,43 +1997,25 @@ mod tests {
                 initial_backoff_secs: 2,
                 max_backoff_secs: 10,
             },
-            |_target, event| events.push(event.clone()),
-            |warning| warnings.push(warning.to_owned()),
-            |delay| sleeps.push(delay),
         )?;
-        let snapshots = outcome.snapshots;
-
         assert_eq!(forge.call_count(), 4);
-        assert_eq!(
-            snapshots.get(&target).map(|snapshot| snapshot.state),
-            Some(PullRequestState::Merged)
-        );
         // Initial poll was quiet even after retrying, so only the subsequent merge emits.
-        assert_eq!(
-            events,
-            vec![
-                WatchEvent::StateChanged {
-                    state: PullRequestState::Merged,
-                    is_draft: false,
-                },
-                WatchEvent::CheckChanged {
-                    name: "crate-tests".to_owned(),
-                    conclusion: CheckConclusion::Success,
-                },
-            ]
-        );
+        assert_recovered_merge(&run, &target);
         // Both retries used initial backoff (2s) because the counter reset after poll 0 succeeded.
-        assert_eq!(sleeps, vec![Duration::from_secs(2), Duration::from_secs(2)]);
-        assert_eq!(warnings.len(), 2);
-        assert!(warnings[0].contains("retry 1/1 in 2s"));
-        assert!(warnings[1].contains("retry 1/1 in 2s"));
+        assert_eq!(
+            run.sleeps,
+            vec![Duration::from_secs(2), Duration::from_secs(2)]
+        );
+        assert_eq!(run.warnings.len(), 2);
+        assert!(run.warnings[0].contains("retry 1/1 in 2s"));
+        assert!(run.warnings[1].contains("retry 1/1 in 2s"));
         Ok(())
     }
 
     #[test]
     fn poll_fails_after_exceeding_max_consecutive_transient_errors() -> TestResult {
         let target = parse_watch_target("octocat/alpha#18", None)?;
-        let forge = FaultyForge::new(vec![
+        let forge = SequenceForge::faulty(vec![
             Err(ForgeError::GraphQl(
                 "A query attribute must be specified and must be a string.".to_owned(),
             )),
@@ -2130,7 +2084,7 @@ mod tests {
         ];
 
         for err in permanent_errors {
-            let forge = FaultyForge::new(vec![Err(err)]);
+            let forge = SequenceForge::faulty(vec![Err(err)]);
             let mut warnings = Vec::new();
             let mut sleeps = Vec::new();
 
@@ -2170,7 +2124,7 @@ mod tests {
             "   1: tokio::runtime::park::CachedParkThread::block_on\n",
         );
 
-        let forge_quiet = FaultyForge::new(vec![
+        let forge_quiet = SequenceForge::faulty(vec![
             Err(ForgeError::Api(raw_octocrab.to_owned())),
             Ok(make_pr(
                 &target,
@@ -2210,7 +2164,7 @@ mod tests {
         assert!(!quiet_warnings[0].contains("Backtrace:"));
         assert!(!quiet_warnings[0].contains("HttpSnafu::build"));
 
-        let forge_verbose = FaultyForge::new(vec![
+        let forge_verbose = SequenceForge::faulty(vec![
             Err(ForgeError::Api(raw_octocrab.to_owned())),
             Ok(make_pr(
                 &target,

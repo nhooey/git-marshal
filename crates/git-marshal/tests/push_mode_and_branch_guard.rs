@@ -1,19 +1,23 @@
 #![forbid(unsafe_code)]
 
+mod common;
+#[path = "common/guard_fakes.rs"]
+mod guard_fakes;
+
 use std::collections::BTreeSet;
 use std::path::Path;
-use std::process::Command;
 
+use common::run_git;
 use git_marshal::body::guard::GuardMode;
 use git_marshal::guard::branch_name::BranchListReader;
 use git_marshal::guard::evaluate_guard_payload_full;
-use git_marshal::guard::pre_push::{NoiseCommitReader, parse_pre_push_stdin};
+use git_marshal::guard::pre_push::parse_pre_push_stdin;
 use git_marshal::guard::push_mode::{
     GitPushModeEdge, LocalPushContext, PrePushModeDecision, PushMode, PushModeEdge,
     evaluate_pre_push_mode, push_mode_from_preferences,
 };
-use git_marshal::guard::restore::StatusChecker;
 use git_marshal_core::push::PushDefault;
+use guard_fakes::{FakeNoiseReader, FakeStatusChecker};
 
 fn read_fixture(dir: &str, name: &str) -> Result<String, Box<dyn std::error::Error>> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -22,29 +26,6 @@ fn read_fixture(dir: &str, name: &str) -> Result<String, Box<dyn std::error::Err
         .join(dir)
         .join(name);
     Ok(std::fs::read_to_string(path)?)
-}
-
-struct CleanStatus;
-impl StatusChecker for CleanStatus {
-    fn porcelain_status(&self, _repo_dir: &Path, _paths: &[String]) -> Result<Vec<u8>, String> {
-        Ok(Vec::new())
-    }
-}
-
-struct NoNoise;
-impl NoiseCommitReader for NoNoise {
-    fn read_unpushed_commits(&self, _repo_dir: &Path) -> Result<Vec<(String, String)>, String> {
-        Ok(Vec::new())
-    }
-
-    fn read_range_commits(
-        &self,
-        _repo_dir: &Path,
-        _base_rev: &str,
-        _head_rev: &str,
-    ) -> Result<Vec<(String, String)>, String> {
-        Ok(Vec::new())
-    }
 }
 
 struct FakePushEdge {
@@ -65,23 +46,6 @@ impl BranchListReader for FakeBranches {
     fn list_local_branches(&self, _repo_dir: &Path) -> Vec<String> {
         self.names.clone()
     }
-}
-
-fn run_git(dir: &Path, args: &[&str]) -> Result<(), Box<dyn std::error::Error>> {
-    let status = Command::new("git")
-        .current_dir(dir)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_AUTHOR_NAME", "Test")
-        .env("GIT_AUTHOR_EMAIL", "test@example.com")
-        .env("GIT_COMMITTER_NAME", "Test")
-        .env("GIT_COMMITTER_EMAIL", "test@example.com")
-        .args(args)
-        .status()?;
-    if !status.success() {
-        return Err(format!("git {args:?} failed").into());
-    }
-    Ok(())
 }
 
 #[test]
@@ -118,8 +82,8 @@ fn push_mode_2_denies_all_default_branch_forms_and_allows_feature_dry_run_and_ta
             GuardMode::Block,
             Path::new("."),
             Some("master"),
-            &CleanStatus,
-            &NoNoise,
+            &FakeStatusChecker::clean(),
+            &FakeNoiseReader::empty(),
             &mode2_edge,
             &empty_branches,
         );
@@ -152,8 +116,8 @@ fn push_mode_2_denies_all_default_branch_forms_and_allows_feature_dry_run_and_ta
             GuardMode::Block,
             Path::new("."),
             Some("master"),
-            &CleanStatus,
-            &NoNoise,
+            &FakeStatusChecker::clean(),
+            &FakeNoiseReader::empty(),
             &mode2_edge,
             &empty_branches,
         );
@@ -174,8 +138,8 @@ fn push_mode_2_denies_all_default_branch_forms_and_allows_feature_dry_run_and_ta
             GuardMode::Block,
             Path::new("."),
             Some("master"),
-            &CleanStatus,
-            &NoNoise,
+            &FakeStatusChecker::clean(),
+            &FakeNoiseReader::empty(),
             &mode1_edge,
             &empty_branches,
         ),
@@ -208,8 +172,8 @@ fn push_mode_3_unset_unattended_and_detached_head_behave_per_spec()
         GuardMode::Block,
         Path::new("."),
         Some("master"),
-        &CleanStatus,
-        &NoNoise,
+        &FakeStatusChecker::clean(),
+        &FakeNoiseReader::empty(),
         &mode3_edge,
         &empty_branches,
     );
@@ -223,8 +187,8 @@ fn push_mode_3_unset_unattended_and_detached_head_behave_per_spec()
         GuardMode::Block,
         Path::new("."),
         Some("master"),
-        &CleanStatus,
-        &NoNoise,
+        &FakeStatusChecker::clean(),
+        &FakeNoiseReader::empty(),
         &mode3_edge,
         &empty_branches,
     );
@@ -250,8 +214,8 @@ fn push_mode_3_unset_unattended_and_detached_head_behave_per_spec()
             GuardMode::Block,
             Path::new("."),
             Some("master"),
-            &CleanStatus,
-            &NoNoise,
+            &FakeStatusChecker::clean(),
+            &FakeNoiseReader::empty(),
             &unset_edge,
             &empty_branches,
         ),
@@ -262,8 +226,8 @@ fn push_mode_3_unset_unattended_and_detached_head_behave_per_spec()
         GuardMode::Block,
         Path::new("."),
         Some("master"),
-        &CleanStatus,
-        &NoNoise,
+        &FakeStatusChecker::clean(),
+        &FakeNoiseReader::empty(),
         &unset_edge,
         &empty_branches,
     );
@@ -284,8 +248,8 @@ fn push_mode_3_unset_unattended_and_detached_head_behave_per_spec()
         GuardMode::Block,
         Path::new("."),
         Some("master"),
-        &CleanStatus,
-        &NoNoise,
+        &FakeStatusChecker::clean(),
+        &FakeNoiseReader::empty(),
         &unattended_edge,
         &empty_branches,
     );
@@ -311,8 +275,8 @@ fn push_mode_3_unset_unattended_and_detached_head_behave_per_spec()
             GuardMode::Block,
             Path::new("."),
             Some("master"),
-            &CleanStatus,
-            &NoNoise,
+            &FakeStatusChecker::clean(),
+            &FakeNoiseReader::empty(),
             &detached_edge,
             &empty_branches,
         ),
@@ -360,8 +324,8 @@ fn fork_remote_with_trunk_default_branch_and_pre_push_stdin_work_offline()
         GuardMode::Block,
         dir.path(),
         Some("trunk"),
-        &CleanStatus,
-        &NoNoise,
+        &FakeStatusChecker::clean(),
+        &FakeNoiseReader::empty(),
         &GitPushModeEdge,
         &empty_branches,
     );
@@ -445,8 +409,8 @@ fn branch_name_guard_reminds_on_invalid_and_allows_valid_and_excluded_commands()
                 GuardMode::Block,
                 Path::new("."),
                 Some("master"),
-                &CleanStatus,
-                &NoNoise,
+                &FakeStatusChecker::clean(),
+                &FakeNoiseReader::empty(),
                 &mode1_edge,
                 &branches,
             ),
@@ -467,8 +431,8 @@ fn branch_name_guard_reminds_on_invalid_and_allows_valid_and_excluded_commands()
             GuardMode::Block,
             Path::new("."),
             Some("master"),
-            &CleanStatus,
-            &NoNoise,
+            &FakeStatusChecker::clean(),
+            &FakeNoiseReader::empty(),
             &mode1_edge,
             &branches,
         );

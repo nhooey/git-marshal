@@ -23,4 +23,5 @@ tempfile.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+cli-auth-traits = { workspace = true, features = ["testing"] }
 serde_yaml_ng.workspace = true

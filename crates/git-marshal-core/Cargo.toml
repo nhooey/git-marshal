@@ -29,4 +29,5 @@ thiserror.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
+cli-auth-traits = { workspace = true, features = ["testing"] }
 tempfile.workspace = true

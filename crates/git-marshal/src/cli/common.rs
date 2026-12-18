@@ -283,12 +283,20 @@ pub(crate) fn resolve_repo_arg(repo_arg: Option<&str>) -> Result<RepoId, String>
     }
 }
 
-pub(crate) fn build_github_forge(
+struct StandardAuthSession {
+    runtime: AuthRuntime,
+    env: git_marshal_core::forge::auth::AuthEnv,
+    req: AuthRequest,
+    fx: ProcessEffects,
+    forge: GitHubForge,
+}
+
+fn open_standard_auth_session(
     auth_overrides: &CliAuthOverrides,
     project_dir: &Path,
     reason: &str,
     quiet: bool,
-) -> Result<GitHubForge, String> {
+) -> Result<StandardAuthSession, String> {
     let repo_root = LocalRepo::discover(project_dir)
         .ok()
         .and_then(|local| local.workdir().map(Path::to_path_buf))
@@ -306,7 +314,23 @@ pub(crate) fn build_github_forge(
     let transport = runtime
         .open_http_transport(&req, &env, &mut fx)
         .map_err(|err| err.to_string())?;
-    GitHubForge::from_transport(&transport).map_err(|err| err.to_string())
+    let forge = GitHubForge::from_transport(&transport).map_err(|err| err.to_string())?;
+    Ok(StandardAuthSession {
+        runtime,
+        env,
+        req,
+        fx,
+        forge,
+    })
+}
+
+pub(crate) fn build_github_forge(
+    auth_overrides: &CliAuthOverrides,
+    project_dir: &Path,
+    reason: &str,
+    quiet: bool,
+) -> Result<GitHubForge, String> {
+    Ok(open_standard_auth_session(auth_overrides, project_dir, reason, quiet)?.forge)
 }
 
 pub(crate) fn build_github_forge_and_child_env(
@@ -315,30 +339,14 @@ pub(crate) fn build_github_forge_and_child_env(
     reason: &str,
     quiet: bool,
 ) -> Result<(GitHubForge, EnvDelta), String> {
-    let repo_root = LocalRepo::discover(project_dir)
-        .ok()
-        .and_then(|local| local.workdir().map(Path::to_path_buf))
-        .unwrap_or_else(|| project_dir.to_path_buf());
-    let loaded = load_config_xdg(None, Some(&repo_root), &auth_overrides.cli_sets)
-        .map_err(|err| err.to_string())?;
-    let runtime = AuthRuntime::from_config(&loaded.value, auth_overrides.merge_profile_from_cli)
-        .map_err(|err| err.to_string())?;
-    let env = collect_auth_env(Some(&repo_root));
-    let req = AuthRequest {
-        scope: Scope::Standard,
-        reason: Reason::new(reason).map_err(|err| err.to_string())?,
-    };
     // Share one ProcessEffects across both capabilities so equal SecretSpecGet plans
     // invoke `secretspec get` only once per run.
-    let mut fx = ProcessEffects::new(quiet);
-    let transport = runtime
-        .open_http_transport(&req, &env, &mut fx)
+    let mut session = open_standard_auth_session(auth_overrides, project_dir, reason, quiet)?;
+    let child_env = session
+        .runtime
+        .resolve_child_credentials(&session.req, &session.env, &mut session.fx)
         .map_err(|err| err.to_string())?;
-    let child_env = runtime
-        .resolve_child_credentials(&req, &env, &mut fx)
-        .map_err(|err| err.to_string())?;
-    let forge = GitHubForge::from_transport(&transport).map_err(|err| err.to_string())?;
-    Ok((forge, child_env))
+    Ok((session.forge, child_env))
 }
 
 pub(crate) fn read_json<T: serde::de::DeserializeOwned>(

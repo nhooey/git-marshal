@@ -30,11 +30,11 @@ clap = { version = "4", default-features = false, features = [
   "usage",
   "error-context",
 ] }
-cli-auth-octocrab = { git = "https://github.com/nhooey/cli-plugins.git", rev = "b8ffa636dbb56dbc5310b3fee96032c690c52a1d" }
-cli-auth-traits = { git = "https://github.com/nhooey/cli-plugins.git", rev = "b8ffa636dbb56dbc5310b3fee96032c690c52a1d" }
-cli-plugin-config = { git = "https://github.com/nhooey/cli-plugins.git", rev = "b8ffa636dbb56dbc5310b3fee96032c690c52a1d" }
-cli-plugin-env = { git = "https://github.com/nhooey/cli-plugins.git", rev = "b8ffa636dbb56dbc5310b3fee96032c690c52a1d" }
-cli-plugin-secretspec = { git = "https://github.com/nhooey/cli-plugins.git", rev = "b8ffa636dbb56dbc5310b3fee96032c690c52a1d" }
+cli-auth-octocrab = { git = "https://github.com/nhooey/cli-plugins.git", rev = "39f5b37e0c4533a5a97b4aad6ed7f86daff03742" }
+cli-auth-traits = { git = "https://github.com/nhooey/cli-plugins.git", rev = "39f5b37e0c4533a5a97b4aad6ed7f86daff03742" }
+cli-plugin-config = { git = "https://github.com/nhooey/cli-plugins.git", rev = "39f5b37e0c4533a5a97b4aad6ed7f86daff03742" }
+cli-plugin-env = { git = "https://github.com/nhooey/cli-plugins.git", rev = "39f5b37e0c4533a5a97b4aad6ed7f86daff03742" }
+cli-plugin-secretspec = { git = "https://github.com/nhooey/cli-plugins.git", rev = "39f5b37e0c4533a5a97b4aad6ed7f86daff03742" }
 comrak = { version = "0.39", default-features = false }
 git-marshal-core = { path = "crates/git-marshal-core" }
 gix = { version = "0.90", default-features = false, features = [

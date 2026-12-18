@@ -13,11 +13,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1797163157,
-        "narHash": "sha256-++fDcFkSRiSXvp+DfmkUGNWNq1xfkl11K69UxxCKpKs=",
+        "lastModified": 1797626652,
+        "narHash": "sha256-Sivz2VTArwXKxPMZOwLSWyk9D4VuXJCguRMvGfqVRdM=",
         "owner": "nhooey",
         "repo": "cli-plugins",
-        "rev": "1141617b1f6155eb5a0a0b85891ae3fc1f819be1",
+        "rev": "39f5b37e0c4533a5a97b4aad6ed7f86daff03742",
         "type": "github"
       },
       "original": {

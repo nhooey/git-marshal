@@ -298,7 +298,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 [[package]]
 name = "cli-auth-octocrab"
 version = "0.1.0"
-source = "git+https://github.com/nhooey/cli-plugins.git?rev=b8ffa636dbb56dbc5310b3fee96032c690c52a1d#b8ffa636dbb56dbc5310b3fee96032c690c52a1d"
+source = "git+https://github.com/nhooey/cli-plugins.git?rev=39f5b37e0c4533a5a97b4aad6ed7f86daff03742#39f5b37e0c4533a5a97b4aad6ed7f86daff03742"
 dependencies = [
  "cli-auth-traits",
  "http",
@@ -314,7 +314,7 @@ dependencies = [
 [[package]]
 name = "cli-auth-traits"
 version = "0.1.0"
-source = "git+https://github.com/nhooey/cli-plugins.git?rev=b8ffa636dbb56dbc5310b3fee96032c690c52a1d#b8ffa636dbb56dbc5310b3fee96032c690c52a1d"
+source = "git+https://github.com/nhooey/cli-plugins.git?rev=39f5b37e0c4533a5a97b4aad6ed7f86daff03742#39f5b37e0c4533a5a97b4aad6ed7f86daff03742"
 dependencies = [
  "secrecy",
  "serde",
@@ -324,7 +324,7 @@ dependencies = [
 [[package]]
 name = "cli-plugin-config"
 version = "0.1.0"
-source = "git+https://github.com/nhooey/cli-plugins.git?rev=b8ffa636dbb56dbc5310b3fee96032c690c52a1d#b8ffa636dbb56dbc5310b3fee96032c690c52a1d"
+source = "git+https://github.com/nhooey/cli-plugins.git?rev=39f5b37e0c4533a5a97b4aad6ed7f86daff03742#39f5b37e0c4533a5a97b4aad6ed7f86daff03742"
 dependencies = [
  "etcetera",
  "figment",
@@ -336,7 +336,7 @@ dependencies = [
 [[package]]
 name = "cli-plugin-env"
 version = "0.1.0"
-source = "git+https://github.com/nhooey/cli-plugins.git?rev=b8ffa636dbb56dbc5310b3fee96032c690c52a1d#b8ffa636dbb56dbc5310b3fee96032c690c52a1d"
+source = "git+https://github.com/nhooey/cli-plugins.git?rev=39f5b37e0c4533a5a97b4aad6ed7f86daff03742#39f5b37e0c4533a5a97b4aad6ed7f86daff03742"
 dependencies = [
  "cli-auth-traits",
  "secrecy",
@@ -346,7 +346,7 @@ dependencies = [
 [[package]]
 name = "cli-plugin-secretspec"
 version = "0.1.0"
-source = "git+https://github.com/nhooey/cli-plugins.git?rev=b8ffa636dbb56dbc5310b3fee96032c690c52a1d#b8ffa636dbb56dbc5310b3fee96032c690c52a1d"
+source = "git+https://github.com/nhooey/cli-plugins.git?rev=39f5b37e0c4533a5a97b4aad6ed7f86daff03742#39f5b37e0c4533a5a97b4aad6ed7f86daff03742"
 dependencies = [
  "cli-auth-traits",
  "cli-plugin-config",
@@ -856,6 +856,7 @@ name = "git-marshal"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "cli-auth-traits",
  "comrak",
  "git-marshal-core",
  "gix",
