@@ -29,6 +29,52 @@
         "type": "github"
       }
     },
+    "clojure-repl-nix": {
+      "inputs": {
+        "clojure-skills-src": "clojure-skills-src",
+        "flake-parts": [
+          "nix-dev-modules",
+          "flake-parts"
+        ],
+        "nixpkgs": [
+          "nix-dev-modules",
+          "nixpkgs"
+        ],
+        "systems": [
+          "nix-dev-modules",
+          "systems"
+        ]
+      },
+      "locked": {
+        "lastModified": 1797803456,
+        "narHash": "sha256-rIu9VzCvqsqCmNupvvZGcDnYmdaFt3T7/iHCX9xxxh0=",
+        "owner": "nhooey",
+        "repo": "clojure-repl-nix",
+        "rev": "c7ef95749d8b85eb93f19d3d36c81ba8e7a0c050",
+        "type": "github"
+      },
+      "original": {
+        "owner": "nhooey",
+        "repo": "clojure-repl-nix",
+        "type": "github"
+      }
+    },
+    "clojure-skills-src": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1792595291,
+        "narHash": "sha256-NQIlMJaFkPqLmmrrzHvURd0YaixcH/a6T76ZQSTF/LU=",
+        "owner": "chaploud",
+        "repo": "clojure-skills",
+        "rev": "75e51ea7fcfceff83a01824eb704bcf87a953582",
+        "type": "github"
+      },
+      "original": {
+        "owner": "chaploud",
+        "repo": "clojure-skills",
+        "type": "github"
+      }
+    },
     "declarative-plans": {
       "inputs": {
         "flake-parts": [
@@ -156,6 +202,7 @@
     },
     "nix-dev-modules": {
       "inputs": {
+        "clojure-repl-nix": "clojure-repl-nix",
         "flake-parts": [
           "dev-flake-parts"
         ],
@@ -167,11 +214,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1797626429,
-        "narHash": "sha256-QH4IDBTaidkiSM4wFtDFFE2QxARFk3oSX6fxv23Kvd8=",
+        "lastModified": 1797805935,
+        "narHash": "sha256-LZgP2FATy/IjeymTF7vIA9kBoKTaELn5681q+bqUnW4=",
         "owner": "nhooey",
         "repo": "nix-dev-modules",
-        "rev": "6146da0da3604fa8c4ca41f8f0006f5fe1335abb",
+        "rev": "2dbbfaca0460a8de9246e26952d66c341017c0be",
         "type": "github"
       },
       "original": {
