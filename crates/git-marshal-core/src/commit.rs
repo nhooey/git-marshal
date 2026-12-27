@@ -529,14 +529,9 @@ fn looks_like_bare_code_token(token: &str) -> bool {
 
     // `camelCase` identifiers (lowercase start + internal uppercase letter, ASCII alphanumeric).
     let mut chars = token.chars();
-    if chars.next().is_some_and(|ch| ch.is_ascii_lowercase())
+    chars.next().is_some_and(|ch| ch.is_ascii_lowercase())
         && chars.clone().any(|ch| ch.is_ascii_uppercase())
         && chars.all(|ch| ch.is_ascii_alphanumeric())
-    {
-        return true;
-    }
-
-    false
 }
 
 fn has_known_code_extension(name: &str) -> bool {
