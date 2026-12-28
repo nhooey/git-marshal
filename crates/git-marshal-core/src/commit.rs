@@ -13,6 +13,21 @@ const KNOWN_CODE_EXTENSIONS: &[&str] = &[
     "h", "go", "java", "rb", "sql", "html", "css",
 ];
 
+/// Embedded shipped YAML dictionary of standard proper-noun technology names
+/// exempted from the bare-code-token commit-message heuristic.
+pub const PROPER_NOUN_TECH_NAMES_YAML: &str = include_str!("proper-noun-tech-names.yaml");
+
+/// Parses a YAML list of proper-noun technology names into a deterministic set.
+///
+/// # Errors
+///
+/// Returns a [`serde_yaml_ng::Error`] if `yaml` is not a valid YAML sequence of
+/// strings.
+pub fn parse_proper_noun_tech_names(yaml: &str) -> Result<BTreeSet<String>, serde_yaml_ng::Error> {
+    let entries: Vec<String> = serde_yaml_ng::from_str(yaml)?;
+    Ok(entries.into_iter().collect())
+}
+
 const NARRATION_FILLER_PHRASES: &[&str] = &[
     "this commit",
     "this pr",
@@ -75,6 +90,7 @@ pub struct CommitLintPolicy {
     pub check_reminders: bool,
     pub fixup_severity: ViolationSeverity,
     pub allowed_multi_commit_reasons: BTreeSet<String>,
+    pub exempt_proper_nouns: BTreeSet<String>,
 }
 
 impl Default for CommitLintPolicy {
@@ -90,6 +106,8 @@ impl Default for CommitLintPolicy {
                 .into_iter()
                 .map(str::to_owned)
                 .collect(),
+            exempt_proper_nouns: parse_proper_noun_tech_names(PROPER_NOUN_TECH_NAMES_YAML)
+                .unwrap_or_default(),
         }
     }
 }
@@ -372,7 +390,7 @@ pub fn lint_commit_message(raw: &str, policy: &CommitLintPolicy) -> Vec<CommitVi
         parsed
             .body
             .as_deref()
-            .map(lint_body_reminders)
+            .map(|body| lint_body_reminders(body, &policy.exempt_proper_nouns))
             .unwrap_or_default()
     } else {
         Vec::new()
@@ -432,7 +450,7 @@ fn lint_subject(subject: &str, policy: &CommitLintPolicy) -> Vec<CommitViolation
         .collect()
 }
 
-fn lint_body_reminders(body: &str) -> Vec<CommitViolation> {
+fn lint_body_reminders(body: &str, exempt_proper_nouns: &BTreeSet<String>) -> Vec<CommitViolation> {
     let segments = gfm::extract_prose_text_segments(body);
     let mut seen_tokens = BTreeSet::new();
     let mut seen_phrases = BTreeSet::new();
@@ -442,7 +460,9 @@ fn lint_body_reminders(body: &str) -> Vec<CommitViolation> {
     for segment in &segments {
         for raw_word in segment.split_whitespace() {
             let token = trim_token_punctuation(raw_word);
-            if looks_like_bare_code_token(token) && seen_tokens.insert(token.to_owned()) {
+            if looks_like_bare_code_token(token, exempt_proper_nouns)
+                && seen_tokens.insert(token.to_owned())
+            {
                 bare_tokens.push(CommitViolation::BareCodeToken {
                     token: token.to_owned(),
                 });
@@ -471,8 +491,8 @@ fn trim_token_punctuation(word: &str) -> &str {
     })
 }
 
-fn looks_like_bare_code_token(token: &str) -> bool {
-    if token.len() < 3 {
+fn looks_like_bare_code_token(token: &str, exempt_proper_nouns: &BTreeSet<String>) -> bool {
+    if token.len() < 3 || exempt_proper_nouns.contains(token) {
         return false;
     }
 
@@ -1057,6 +1077,76 @@ Note: This prose line starts with a word and colon but still exceeds seventy-two
                     line: 5,
                     actual: 87,
                     max: 72,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn shipped_proper_noun_tech_names_yaml_is_valid_sorted_and_unique()
+    -> Result<(), serde_yaml_ng::Error> {
+        let entries: Vec<String> = serde_yaml_ng::from_str(PROPER_NOUN_TECH_NAMES_YAML)?;
+        assert!(!entries.is_empty());
+        assert!(entries.iter().all(|entry| !entry.trim().is_empty()));
+        for pair in entries.windows(2) {
+            assert!(
+                pair[0] < pair[1],
+                "proper-noun-tech-names.yaml out of order or duplicate: {:?} >= {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+
+        let parsed = parse_proper_noun_tech_names(PROPER_NOUN_TECH_NAMES_YAML)?;
+        for expected in [
+            "macOS",
+            "NixOS",
+            "GitHub",
+            "OrbStack",
+            "JavaScript",
+            "TypeScript",
+            "Node.js",
+        ] {
+            assert!(
+                parsed.contains(expected),
+                "missing expected entry {expected}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn exempts_standard_proper_noun_tech_names_while_flagging_real_code_tokens() {
+        let raw = "\
+Align runtime defaults across platforms
+
+Support macOS, NixOS, GitHub, OrbStack, JavaScript, and TypeScript
+cleanly alongside iOS, iPadOS, gRPC, eBPF, mTLS, vCPU, Node.js, and
+Next.js without false reminders.
+";
+        let policy = CommitLintPolicy::skill().with_reminders(true);
+        assert_eq!(lint_commit_message(raw, &policy), Vec::new());
+
+        let with_code = "\
+Flag real identifiers beside proper nouns
+
+Support macOS and NixOS, but still catch commitMsg, targetOS,
+headRefName, and index.js in prose.
+";
+        assert_eq!(
+            lint_commit_message(with_code, &policy),
+            vec![
+                CommitViolation::BareCodeToken {
+                    token: "commitMsg".to_owned(),
+                },
+                CommitViolation::BareCodeToken {
+                    token: "targetOS".to_owned(),
+                },
+                CommitViolation::BareCodeToken {
+                    token: "headRefName".to_owned(),
+                },
+                CommitViolation::BareCodeToken {
+                    token: "index.js".to_owned(),
                 },
             ]
         );

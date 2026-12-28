@@ -1,0 +1,5 @@
+Support cross-platform tooling in prose
+
+Run builds on macOS and NixOS with OrbStack, publish pull requests on
+GitHub, and check JavaScript, TypeScript, Node.js, and Next.js inputs
+alongside iOS, gRPC, eBPF, mTLS, and vCPU targets.
