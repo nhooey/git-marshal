@@ -253,3 +253,128 @@ fn offline_subcommands_succeed_with_empty_env_and_no_secretspec_on_path()
     assert!(config_stdout.contains("capabilities:"));
     Ok(())
 }
+
+#[test]
+fn auth_exec_merge_resolves_op_on_path_in_get_and_run_modes()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let bin_dir = dir.path().join("bin");
+    let fake_home = dir.path().join("home");
+    let fallback_bin = fake_home.join(".local").join("bin");
+    std::fs::create_dir_all(&bin_dir)?;
+    std::fs::create_dir_all(&fallback_bin)?;
+
+    std::fs::write(
+        dir.path().join("secretspec.toml"),
+        include_str!("fixtures/auth-exec/secretspec.toml"),
+    )?;
+    write_executable(
+        &bin_dir.join("secretspec"),
+        include_str!("fixtures/auth-exec/stub-secretspec-require-op.sh"),
+    )?;
+    write_executable(
+        &fallback_bin.join("op"),
+        include_str!("fixtures/auth-exec/stub-op.sh"),
+    )?;
+    let probe_child = bin_dir.join("probe-child");
+    write_executable(
+        &probe_child,
+        include_str!("fixtures/auth-exec/probe-child.sh"),
+    )?;
+
+    let path_env = format!("{}:/bin:/usr/bin", bin_dir.display());
+    let record_file = dir.path().join("resolved-op.txt");
+
+    // 1. Default `elevation: get`: `op` is absent from PATH, resolved via fallback dir.
+    let get_out = Command::new(env!("CARGO_BIN_EXE_git-marshal"))
+        .current_dir(dir.path())
+        .env_clear()
+        .env("HOME", &fake_home)
+        .env("PATH", &path_env)
+        .env("GH_TOKEN", "everyday-token")
+        .env("STUB_OP_RECORD_FILE", &record_file)
+        .args([
+            "auth",
+            "exec",
+            "--scope",
+            "merge",
+            "--quiet",
+            "--",
+            &probe_child.display().to_string(),
+            "ready-undo",
+            "0",
+        ])
+        .output()?;
+    assert_eq!(
+        get_out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&get_out.stderr)
+    );
+    let get_stdout = String::from_utf8_lossy(&get_out.stdout);
+    assert!(get_stdout.contains("GITHUB_TOKEN=stub-merge-secret-from-op"));
+    assert!(get_stdout.contains("GH_TOKEN=<unset>"));
+    assert!(get_stdout.contains("ARG=ready-undo"));
+    let resolved_op = std::fs::read_to_string(&record_file)?;
+    assert!(!resolved_op.trim().is_empty());
+
+    // 2. `elevation: run`: `secretspec run` wrapper also gets `op` resolved on PATH.
+    let run_out = Command::new(env!("CARGO_BIN_EXE_git-marshal"))
+        .current_dir(dir.path())
+        .env_clear()
+        .env("HOME", &fake_home)
+        .env("PATH", &path_env)
+        .env("GH_TOKEN", "everyday-token")
+        .args([
+            "--set",
+            "plugins.secretspec.elevation=\"run\"",
+            "auth",
+            "exec",
+            "--scope",
+            "merge",
+            "--quiet",
+            "--",
+            &probe_child.display().to_string(),
+            "ready-run",
+            "0",
+        ])
+        .output()?;
+    assert_eq!(
+        run_out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+    let run_stdout = String::from_utf8_lossy(&run_out.stdout);
+    assert!(run_stdout.contains("GITHUB_TOKEN=stub-merge-secret-from-op"));
+    assert!(run_stdout.contains("GH_TOKEN=<unset>"));
+    assert!(run_stdout.contains("ARG=ready-run"));
+
+    // 3. When `op` is already on caller PATH, caller PATH takes strict precedence.
+    let caller_op = bin_dir.join("op");
+    write_executable(&caller_op, include_str!("fixtures/auth-exec/stub-op.sh"))?;
+    let caller_out = Command::new(env!("CARGO_BIN_EXE_git-marshal"))
+        .current_dir(dir.path())
+        .env_clear()
+        .env("HOME", &fake_home)
+        .env("PATH", &path_env)
+        .env("STUB_OP_RECORD_FILE", &record_file)
+        .args([
+            "auth",
+            "exec",
+            "--scope",
+            "merge",
+            "--quiet",
+            "--",
+            &probe_child.display().to_string(),
+            "caller-op",
+            "0",
+        ])
+        .output()?;
+    assert_eq!(caller_out.status.code(), Some(0));
+    assert_eq!(
+        std::fs::read_to_string(&record_file)?.trim(),
+        caller_op.display().to_string()
+    );
+    Ok(())
+}

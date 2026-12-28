@@ -230,6 +230,17 @@ pub enum SyncError {
     },
     #[error("refused to mark {pr_number} ready for review: {detail}")]
     ChecksNotGreen { pr_number: PrNumber, detail: String },
+    #[error(
+        "{}",
+        format_draft_permission_denied(repo, *pr_number, *target_draft, *body_synced, detail)
+    )]
+    DraftTransitionPermissionDenied {
+        repo: RepoId,
+        pr_number: PrNumber,
+        target_draft: bool,
+        body_synced: bool,
+        detail: String,
+    },
     #[error("pull request did not read back as sent after sync")]
     ReadBackMismatch,
     #[error(transparent)]
@@ -244,10 +255,52 @@ impl SyncError {
             Self::ReadBackMismatch
             | Self::AutoPushFailed { .. }
             | Self::ChecksNotGreen { .. }
+            | Self::DraftTransitionPermissionDenied { .. }
             | Self::Forge(_) => 1,
             Self::EmptyRange | Self::InvalidRange(_) | Self::HeadBranchNotPushed { .. } => 2,
             Self::SingleCommitRefused(_) => 4,
         }
+    }
+}
+
+fn format_draft_permission_denied(
+    repo: &RepoId,
+    pr_number: PrNumber,
+    target_draft: bool,
+    body_synced: bool,
+    detail: &str,
+) -> String {
+    let (action, flag) = if target_draft {
+        ("convert to draft", "--draft")
+    } else {
+        ("mark ready for review", "--ready")
+    };
+    let synced_note = if body_synced {
+        " Pull request title and body were already synced."
+    } else {
+        ""
+    };
+    format!(
+        "failed to {action} for {repo} {pr_number}: GitHub's GraphQL draft/ready mutations \
+         require `Contents: write` on fine-grained PATs, which standard tokens intentionally omit \
+         ({detail}).{synced_note} Toggle draft status in the GitHub UI, or run interactively with \
+         `git-marshal auth exec --scope merge -- git-marshal sync {flag}`."
+    )
+}
+
+fn is_draft_permission_error(err: &ForgeError) -> bool {
+    match err {
+        ForgeError::Auth(_) => true,
+        ForgeError::GraphQl(message) | ForgeError::Api(message) => {
+            let lower = message.to_ascii_lowercase();
+            lower.contains("resource not accessible")
+                || lower.contains("forbidden")
+                || lower.contains("http 403")
+                || lower.contains("does not have permission")
+        }
+        ForgeError::InvalidRepoId(_)
+        | ForgeError::NotFound { .. }
+        | ForgeError::InvalidResponse(_) => false,
     }
 }
 
@@ -554,7 +607,8 @@ pub fn sync_pull_request_with_remote<F: Forge, R: RemoteBranchEdge>(
         }
         SyncAction::None => {
             let pr = existing.ok_or(SyncError::ReadBackMismatch)?;
-            let transitioned = apply_draft_transition(forge, request.repo, &pr, draft_action)?;
+            let transitioned =
+                apply_draft_transition(forge, request.repo, &pr, draft_action, false)?;
             if transitioned {
                 Ok((
                     SyncOutcome::Synced {
@@ -586,7 +640,7 @@ pub fn sync_pull_request_with_remote<F: Forge, R: RemoteBranchEdge>(
                 },
             )?;
             verify_read_back(forge, request.repo, updated.number, &rendered)?;
-            let _ = apply_draft_transition(forge, request.repo, &updated, draft_action)?;
+            let _ = apply_draft_transition(forge, request.repo, &updated, draft_action, true)?;
             Ok((
                 SyncOutcome::Synced {
                     pr_number: updated.number,
@@ -626,38 +680,50 @@ fn apply_draft_transition<F: Forge>(
     repo: &RepoId,
     pr: &PullRequest,
     draft_action: DraftAction,
+    body_synced: bool,
 ) -> Result<bool, SyncError> {
-    match draft_action {
-        DraftAction::Keep => Ok(false),
+    let target_draft = match draft_action {
+        DraftAction::Keep => return Ok(false),
         DraftAction::Draft => {
             if pr.is_draft {
-                Ok(false)
-            } else {
-                forge.set_pull_request_draft(repo, pr.number, true)?;
-                Ok(true)
+                return Ok(false);
             }
+            true
         }
         DraftAction::Ready => {
             if !pr.is_draft {
-                Ok(false)
-            } else {
-                forge.set_pull_request_draft(repo, pr.number, false)?;
-                Ok(true)
+                return Ok(false);
             }
+            false
         }
         DraftAction::ReadyIfGreen => {
             if !pr.is_draft {
-                Ok(false)
-            } else {
-                verify_checks_green(&pr.checks).map_err(|detail| SyncError::ChecksNotGreen {
-                    pr_number: pr.number,
-                    detail,
-                })?;
-                forge.set_pull_request_draft(repo, pr.number, false)?;
-                Ok(true)
+                return Ok(false);
             }
+            verify_checks_green(&pr.checks).map_err(|detail| SyncError::ChecksNotGreen {
+                pr_number: pr.number,
+                detail,
+            })?;
+            false
         }
-    }
+    };
+
+    forge
+        .set_pull_request_draft(repo, pr.number, target_draft)
+        .map_err(|err| {
+            if is_draft_permission_error(&err) {
+                SyncError::DraftTransitionPermissionDenied {
+                    repo: repo.clone(),
+                    pr_number: pr.number,
+                    target_draft,
+                    body_synced,
+                    detail: err.to_string(),
+                }
+            } else {
+                SyncError::Forge(err)
+            }
+        })?;
+    Ok(true)
 }
 
 fn resolve_target_pr<F: Forge>(
@@ -1216,6 +1282,173 @@ across two lines without ending a sentence.
             ..RenderOptions::default()
         };
         assert!(render_commits(&ordinary_merge, &repo, "master", &opt_in, &policy).is_ok());
+        Ok(())
+    }
+
+    struct DraftDeniedForge {
+        inner: FakeForge,
+    }
+
+    impl Forge for DraftDeniedForge {
+        fn get_pull_request(
+            &self,
+            repo: &RepoId,
+            number: PrNumber,
+        ) -> Result<PullRequest, ForgeError> {
+            self.inner.get_pull_request(repo, number)
+        }
+
+        fn list_open_pull_requests(&self, repo: &RepoId) -> Result<Vec<PullRequest>, ForgeError> {
+            self.inner.list_open_pull_requests(repo)
+        }
+
+        fn has_pull_request_history(&self, repo: &RepoId) -> Result<bool, ForgeError> {
+            self.inner.has_pull_request_history(repo)
+        }
+
+        fn create_pull_request(
+            &mut self,
+            repo: &RepoId,
+            request: &CreatePullRequest,
+        ) -> Result<PullRequest, ForgeError> {
+            self.inner.create_pull_request(repo, request)
+        }
+
+        fn update_pull_request(
+            &mut self,
+            repo: &RepoId,
+            number: PrNumber,
+            update: &UpdatePullRequest,
+        ) -> Result<PullRequest, ForgeError> {
+            self.inner.update_pull_request(repo, number, update)
+        }
+
+        fn set_pull_request_draft(
+            &mut self,
+            _repo: &RepoId,
+            _number: PrNumber,
+            _is_draft: bool,
+        ) -> Result<PullRequest, ForgeError> {
+            Err(ForgeError::GraphQl(
+                "Resource not accessible by personal access token".to_owned(),
+            ))
+        }
+
+        fn add_comment(
+            &mut self,
+            repo: &RepoId,
+            number: PrNumber,
+            body: &str,
+        ) -> Result<git_marshal_core::forge::IssueComment, ForgeError> {
+            self.inner.add_comment(repo, number, body)
+        }
+    }
+
+    #[test]
+    fn sync_reports_actionable_permission_error_when_draft_mutation_is_denied()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let repo = RepoId::parse("nhooey/git-marshal")?;
+        let commits = vec![one_commit("abcdef1234567", "Add feature", "Explain why.")];
+        let opts = RenderOptions::default();
+        let policy = SingleCommitPolicy::default();
+
+        let mut forge = DraftDeniedForge {
+            inner: FakeForge::new(),
+        };
+        let mut remote = AssumeRemotePushed;
+        let request = SyncRequest {
+            repo: &repo,
+            head_ref: "draft-perm-test",
+            base_ref: "master",
+            explicit_pr: None,
+            commits: &commits,
+            render_opts: &opts,
+            single_commit_policy: &policy,
+            draft: true,
+            saved_backup_path: None,
+            saved_backup_text: None,
+            force: false,
+        };
+
+        // Creating a new PR as draft uses REST POST and succeeds without GraphQL mutations.
+        let (created, _) = sync_pull_request_with_remote(
+            &mut forge,
+            &mut remote,
+            &request,
+            false,
+            DraftAction::Draft,
+        )?;
+        assert!(matches!(created, SyncOutcome::Created { .. }));
+
+        // Re-syncing an already-draft PR with --draft is a no-op (never calls GraphQL mutation).
+        let (noop, _) = sync_pull_request_with_remote(
+            &mut forge,
+            &mut remote,
+            &request,
+            false,
+            DraftAction::Draft,
+        )?;
+        assert!(matches!(noop, SyncOutcome::AlreadyInSync { .. }));
+
+        // Transitioning draft -> ready with a standard token surfaces a typed actionable error.
+        let ready_request = SyncRequest {
+            draft: false,
+            ..request
+        };
+        let err = sync_pull_request_with_remote(
+            &mut forge,
+            &mut remote,
+            &ready_request,
+            false,
+            DraftAction::Ready,
+        )
+        .err()
+        .ok_or("expected DraftTransitionPermissionDenied")?;
+        assert!(matches!(
+            err,
+            SyncError::DraftTransitionPermissionDenied {
+                target_draft: false,
+                body_synced: false,
+                ..
+            }
+        ));
+        let msg = err.to_string();
+        assert!(msg.contains("Contents: write"));
+        assert!(msg.contains("git-marshal auth exec --scope merge -- git-marshal sync --ready"));
+        assert!(!msg.contains("already synced"));
+
+        // When title/body also patched before the failed transition, message notes body was synced.
+        let updated_commits = vec![one_commit(
+            "fedcba7654321",
+            "Add feature updated",
+            "Updated body.",
+        )];
+        let patch_request = SyncRequest {
+            commits: &updated_commits,
+            ..ready_request
+        };
+        let patch_err = sync_pull_request_with_remote(
+            &mut forge,
+            &mut remote,
+            &patch_request,
+            false,
+            DraftAction::Ready,
+        )
+        .err()
+        .ok_or("expected DraftTransitionPermissionDenied after patch")?;
+        assert!(matches!(
+            patch_err,
+            SyncError::DraftTransitionPermissionDenied {
+                target_draft: false,
+                body_synced: true,
+                ..
+            }
+        ));
+        assert!(
+            patch_err
+                .to_string()
+                .contains("title and body were already synced")
+        );
         Ok(())
     }
 }

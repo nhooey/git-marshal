@@ -6,6 +6,7 @@
 //! configuration files or shims are read.
 
 use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -587,7 +588,150 @@ pub fn apply_env_delta(cmd: &mut Command, delta: &EnvDelta) {
     }
 }
 
+/// Returns ordered fallback directories commonly housing the 1Password CLI (`op`)
+/// when invoked from non-login, hook, or agent shells whose `PATH` omits Homebrew
+/// or user-local bin directories.
+#[must_use]
+pub fn op_fallback_dirs(home: Option<&Path>, user: Option<&str>) -> Vec<PathBuf> {
+    let user_profile = user
+        .map(str::trim)
+        .filter(|name| !name.is_empty() && !name.contains(['/', '\\', '\0']))
+        .map(|name| {
+            PathBuf::from("/etc/profiles/per-user")
+                .join(name)
+                .join("bin")
+        });
+    let home_dirs = home
+        .filter(|path| !path.as_os_str().is_empty())
+        .into_iter()
+        .flat_map(|dir| {
+            [
+                dir.join(".nix-profile").join("bin"),
+                dir.join(".local").join("bin"),
+            ]
+        });
+
+    [
+        PathBuf::from("/opt/homebrew/bin"),
+        PathBuf::from("/usr/local/bin"),
+        PathBuf::from("/run/current-system/sw/bin"),
+    ]
+    .into_iter()
+    .chain(user_profile)
+    .chain(home_dirs)
+    .chain([
+        PathBuf::from("/home/linuxbrew/.linuxbrew/bin"),
+        PathBuf::from("/snap/bin"),
+        PathBuf::from("/usr/bin"),
+    ])
+    .collect()
+}
+
+/// Pure `PATH` augmentation for helper binaries such as `op` (1Password CLI).
+///
+/// Returns `None` when `binary` is already executable on `current_path` or when
+/// no directory in `fallback_dirs` provides an executable `binary`. Otherwise
+/// returns `Some(augmented_path)` with the first matching fallback directory
+/// appended to the end of `current_path` so caller precedence is preserved.
+#[must_use]
+pub fn augment_path_for_binary(
+    current_path: Option<&OsStr>,
+    binary: &str,
+    fallback_dirs: &[PathBuf],
+    is_executable: impl Fn(&Path) -> bool,
+) -> Option<OsString> {
+    let existing: Vec<PathBuf> = current_path
+        .filter(|raw| !raw.is_empty())
+        .map(|raw| std::env::split_paths(raw).collect())
+        .unwrap_or_default();
+
+    let already_present = existing
+        .iter()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .any(|dir| is_executable(&dir.join(binary)));
+    if already_present {
+        return None;
+    }
+
+    let discovered = fallback_dirs
+        .iter()
+        .find(|dir| !existing.contains(dir) && is_executable(&dir.join(binary)))?;
+
+    std::env::join_paths(
+        existing
+            .into_iter()
+            .chain(std::iter::once(discovered.clone())),
+    )
+    .ok()
+}
+
+fn is_secretspec_program(program: &OsStr) -> bool {
+    Path::new(program).file_name() == Some(OsStr::new("secretspec"))
+}
+
+fn program_is_resolvable(
+    program: &OsStr,
+    current_path: Option<&OsStr>,
+    is_executable: impl Fn(&Path) -> bool,
+) -> bool {
+    let path = Path::new(program);
+    if path.components().count() > 1 {
+        return is_executable(path);
+    }
+    current_path
+        .filter(|raw| !raw.is_empty())
+        .is_some_and(|raw| {
+            std::env::split_paths(raw)
+                .filter(|dir| !dir.as_os_str().is_empty())
+                .any(|dir| is_executable(&dir.join(program)))
+        })
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn env_string_from_delta_or_process(delta: &EnvDelta, key: &str) -> Option<String> {
+    if delta.remove.contains(key) {
+        return None;
+    }
+    delta
+        .set
+        .get(key)
+        .map(|val| val.expose().to_owned())
+        .or_else(|| std::env::var(key).ok())
+}
+
+fn env_path_from_delta_or_process(delta: &EnvDelta, key: &str) -> Option<PathBuf> {
+    if delta.remove.contains(key) {
+        return None;
+    }
+    delta
+        .set
+        .get(key)
+        .map(|val| PathBuf::from(val.expose()))
+        .or_else(|| std::env::var_os(key).map(PathBuf::from))
+}
+
 /// Converts a pure [`CommandSpec`] into a `std::process::Command`.
+///
+/// When spawning `secretspec`, ensures the 1Password CLI (`op`) is resolvable on
+/// `PATH` by appending the first standard fallback directory containing an
+/// executable `op` if `op` is not already present on `PATH`.
 #[must_use]
 pub fn command_from_spec(spec: &CommandSpec) -> Command {
     let mut cmd = Command::new(&spec.program);
@@ -596,6 +740,29 @@ pub fn command_from_spec(spec: &CommandSpec) -> Command {
         cmd.current_dir(cwd);
     }
     apply_env_delta(&mut cmd, &spec.env);
+
+    if is_secretspec_program(&spec.program) && !spec.env.remove.contains("PATH") {
+        let effective_path = spec
+            .env
+            .set
+            .get("PATH")
+            .map(|val| OsString::from(val.expose()))
+            .or_else(|| std::env::var_os("PATH"));
+        if program_is_resolvable(&spec.program, effective_path.as_deref(), is_executable_file) {
+            let home = env_path_from_delta_or_process(&spec.env, "HOME");
+            let user = env_string_from_delta_or_process(&spec.env, "USER");
+            let fallbacks = op_fallback_dirs(home.as_deref(), user.as_deref());
+            if let Some(augmented) = augment_path_for_binary(
+                effective_path.as_deref(),
+                "op",
+                &fallbacks,
+                is_executable_file,
+            ) {
+                cmd.env("PATH", augmented);
+            }
+        }
+    }
+
     cmd
 }
 
@@ -629,22 +796,7 @@ impl Probe for OsProbe {
         let Some(path_var) = std::env::var_os("PATH") else {
             return false;
         };
-        std::env::split_paths(&path_var).any(|dir| {
-            let candidate = dir.join(program);
-            if !candidate.is_file() {
-                return false;
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::metadata(&candidate)
-                    .is_ok_and(|meta| meta.permissions().mode() & 0o111 != 0)
-            }
-            #[cfg(not(unix))]
-            {
-                true
-            }
-        })
+        std::env::split_paths(&path_var).any(|dir| is_executable_file(&dir.join(program)))
     }
 }
 
@@ -965,5 +1117,75 @@ mod tests {
                 capability: "http-transport"
             })
         ));
+    }
+
+    #[test]
+    fn augment_path_for_op_appends_first_executable_fallback_without_shadowing()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fallbacks = op_fallback_dirs(Some(Path::new("/home/tester")), Some("tester"));
+        assert_eq!(fallbacks[0], PathBuf::from("/opt/homebrew/bin"));
+        assert_eq!(fallbacks[1], PathBuf::from("/usr/local/bin"));
+        assert!(fallbacks.contains(&PathBuf::from("/etc/profiles/per-user/tester/bin")));
+        assert!(fallbacks.contains(&PathBuf::from("/home/tester/.local/bin")));
+
+        let base_path = std::env::join_paths(["/custom/bin", "/usr/bin"])?;
+
+        // 1. `op` missing from PATH, present in `/opt/homebrew/bin` -> appended at end.
+        let augmented = augment_path_for_binary(Some(&base_path), "op", &fallbacks, |path| {
+            path == Path::new("/opt/homebrew/bin/op") || path == Path::new("/usr/local/bin/op")
+        })
+        .ok_or("expected augmented PATH when op is in fallback dir")?;
+        let entries: Vec<PathBuf> = std::env::split_paths(&augmented).collect();
+        assert_eq!(
+            entries,
+            vec![
+                PathBuf::from("/custom/bin"),
+                PathBuf::from("/usr/bin"),
+                PathBuf::from("/opt/homebrew/bin"),
+            ]
+        );
+
+        // 2. `op` already on PATH -> returns None (PATH untouched).
+        let untouched = augment_path_for_binary(Some(&base_path), "op", &fallbacks, |path| {
+            path == Path::new("/custom/bin/op") || path == Path::new("/opt/homebrew/bin/op")
+        });
+        assert_eq!(untouched, None);
+
+        // 3. `op` not installed anywhere -> returns None.
+        let missing = augment_path_for_binary(Some(&base_path), "op", &fallbacks, |_| false);
+        assert_eq!(missing, None);
+
+        // 4. Empty or unset PATH -> yields only the discovered fallback directory (no leading `:`).
+        let from_empty = augment_path_for_binary(Some(OsStr::new("")), "op", &fallbacks, |path| {
+            path == Path::new("/usr/local/bin/op")
+        })
+        .ok_or("expected discovered fallback dir for empty PATH")?;
+        assert_eq!(from_empty, OsString::from("/usr/local/bin"));
+        Ok(())
+    }
+
+    #[test]
+    fn is_executable_file_follows_symlinks_and_rejects_non_executable_files()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let real_op = dir.path().join("op-real");
+        std::fs::write(&real_op, "#!/bin/sh\nexit 0\n")?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt, symlink};
+
+            // Non-executable file returns false.
+            std::fs::set_permissions(&real_op, std::fs::Permissions::from_mode(0o644))?;
+            assert!(!is_executable_file(&real_op));
+
+            // Executable target reached via symlink (like Homebrew Caskroom) returns true.
+            std::fs::set_permissions(&real_op, std::fs::Permissions::from_mode(0o755))?;
+            let link_op = dir.path().join("op");
+            symlink(&real_op, &link_op)?;
+            assert!(is_executable_file(&link_op));
+        }
+
+        Ok(())
     }
 }
