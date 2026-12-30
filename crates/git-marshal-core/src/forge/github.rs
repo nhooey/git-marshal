@@ -13,8 +13,8 @@ use tokio::runtime::{Builder as RuntimeBuilder, Runtime};
 
 use crate::forge::{
     CheckConclusion, CheckRun, CreatePullRequest, Forge, ForgeError, IssueComment, MergeableState,
-    PullRequest, PullRequestState, RepoId, ReviewDecision, ReviewThread, ReviewThreadComment,
-    UpdatePullRequest,
+    PullRequest, PullRequestState, RepoId, RepoVisibility, ReviewDecision, ReviewThread,
+    ReviewThreadComment, UpdatePullRequest,
 };
 use crate::stack::PrNumber;
 
@@ -141,6 +141,14 @@ query HasPullRequestHistory($owner: String!, $name: String!) {
     pullRequests(first: 1) {
       totalCount
     }
+  }
+}
+"#;
+
+const GET_REPOSITORY_VISIBILITY_QUERY: &str = r#"
+query GetRepositoryVisibility($owner: String!, $name: String!) {
+  repository(owner: $owner, name: $name) {
+    isPrivate
   }
 }
 "#;
@@ -345,6 +353,26 @@ impl Forge for GitHubForge {
         Ok(total > 0)
     }
 
+    fn get_repository_visibility(&self, repo: &RepoId) -> Result<RepoVisibility, ForgeError> {
+        let body = QueryBody {
+            variables: ListOpenPullRequestsVariables {
+                owner: repo.owner.clone(),
+                name: repo.name.clone(),
+            },
+            query: GET_REPOSITORY_VISIBILITY_QUERY,
+            operation_name: "GetRepositoryVisibility",
+        };
+        let data: GetRepositoryVisibilityData = self.execute_graphql(&body)?;
+        let repository = data.repository.ok_or_else(|| {
+            ForgeError::GraphQl(format!("could not resolve to a repository `{repo}`"))
+        })?;
+        Ok(if repository.is_private {
+            RepoVisibility::Private
+        } else {
+            RepoVisibility::Public
+        })
+    }
+
     fn create_pull_request(
         &mut self,
         repo: &RepoId,
@@ -529,6 +557,17 @@ struct PullRequestIdVariables {
 #[derive(Debug, Deserialize)]
 struct HasPullRequestHistoryData {
     repository: Option<HasPullRequestHistoryRepository>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GetRepositoryVisibilityData {
+    repository: Option<GetRepositoryVisibilityRepository>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GetRepositoryVisibilityRepository {
+    is_private: bool,
 }
 
 #[derive(Debug, Deserialize)]

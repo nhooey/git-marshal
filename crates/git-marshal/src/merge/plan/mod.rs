@@ -6,14 +6,19 @@ pub mod gates;
 pub mod graph;
 pub mod model;
 
+use git_marshal_core::commit::PublicPrivacyConfig;
+
 use crate::merge::journal::TrainJournalState;
-use crate::merge::plan::gates::{check_closed_refusal, evaluate_decision, evaluate_plan};
+use crate::merge::plan::gates::{
+    check_closed_refusal, evaluate_decision, evaluate_plan, evaluate_plan_with_privacy,
+};
 use crate::merge::plan::graph::resolve_graph;
-use crate::merge::plan::model::{FactsDocument, MergePlan, PlanError, TestResults};
+use crate::merge::plan::model::{FactsDocument, MergePlan, PlanError, RepoFacts, TestResults};
 
 /// Builds a deterministic [`MergePlan`] from `facts`, enforcing closed-PR
-/// refusals against `prior_journal`, commit-message format gates, and
-/// dependency ordering without cycles.
+/// refusals against `prior_journal`, commit-message format gates (including
+/// default fail-closed public-privacy checks), and dependency ordering without
+/// cycles.
 ///
 /// # Errors
 ///
@@ -25,6 +30,29 @@ pub fn build_plan(
     check_closed_refusal(facts, prior_journal)?;
     let resolved = resolve_graph(facts)?;
     Ok(evaluate_plan(facts, &resolved))
+}
+
+/// Builds a deterministic [`MergePlan`] from `facts` using a caller-supplied
+/// per-repository public-privacy policy resolver.
+///
+/// # Errors
+///
+/// Returns [`PlanError::ClosedPullRequestsRefused`] or [`PlanError::Cycle`].
+pub fn build_plan_with_privacy<F>(
+    facts: &FactsDocument,
+    prior_journal: Option<&TrainJournalState>,
+    resolve_privacy: F,
+) -> Result<MergePlan, PlanError>
+where
+    F: Fn(&str, Option<&RepoFacts>) -> Option<PublicPrivacyConfig>,
+{
+    check_closed_refusal(facts, prior_journal)?;
+    let resolved = resolve_graph(facts)?;
+    Ok(evaluate_plan_with_privacy(
+        facts,
+        &resolved,
+        resolve_privacy,
+    ))
 }
 
 /// Applies stage-4 [`TestResults`] to `plan`, enforcing conflict cuts, test
@@ -77,6 +105,8 @@ mod tests {
             default_tip: "0000000".to_owned(),
             checkout: Some("/tmp/repo".to_owned()),
             checkout_error: None,
+            visibility: None,
+            is_private: None,
         }
     }
 
@@ -232,6 +262,81 @@ mod tests {
             build_plan(&cyclic, None),
             Err(PlanError::Cycle(_))
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn enforces_public_privacy_gate_and_exempts_confirmed_private_repos()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::merge::plan::model::{GateName, GateResult};
+        use git_marshal_core::forge::RepoVisibility;
+
+        let public_pr = PrFacts {
+            title: "Reference acme-private-ops in title".to_owned(),
+            commits: vec![CommitInfo {
+                commit: "1111111".to_owned(),
+                message: "Sync helper\n\nTested under `/Users/alice/code/repo`.".to_owned(),
+            }],
+            ..sample_pr("acme/public-cli", 1, "feat-leak", "master", "1111111")
+        };
+        let private_pr = PrFacts {
+            title: "Update acme-private-ops settings".to_owned(),
+            commits: vec![CommitInfo {
+                commit: "2222222".to_owned(),
+                message: "Update acme-private-ops settings\n\nLinks acme/secret-infra.".to_owned(),
+            }],
+            ..sample_pr("acme/acme-private-ops", 2, "feat-priv", "master", "2222222")
+        };
+
+        let mut private_repo = sample_repo("acme/acme-private-ops");
+        private_repo.is_private = Some(true);
+        let mut public_repo = sample_repo("acme/public-cli");
+        public_repo.visibility = Some(RepoVisibility::Public);
+
+        let facts = FactsDocument {
+            owner: "acme".to_owned(),
+            after: Vec::new(),
+            repositories: vec![public_repo, private_repo],
+            pull_requests: vec![public_pr, private_pr],
+        };
+
+        let privacy_cfg = PublicPrivacyConfig::default()
+            .with_private_repositories(["acme-private-ops", "acme/secret-infra"]);
+        let plan = build_plan_with_privacy(&facts, None, |_, repo_facts| {
+            if repo_facts.and_then(RepoFacts::resolved_visibility) == Some(RepoVisibility::Private)
+            {
+                None
+            } else {
+                Some(privacy_cfg.clone())
+            }
+        })?;
+
+        let planned_public = plan
+            .pull_requests
+            .iter()
+            .find(|pr| pr.repository == "acme/public-cli")
+            .ok_or("missing public PR")?;
+        assert_eq!(planned_public.outcome, PrOutcome::Waits);
+        let msg_gate = planned_public
+            .gates
+            .iter()
+            .find(|gate| gate.gate == GateName::MessageFormat)
+            .ok_or("missing MessageFormat gate")?;
+        assert_eq!(msg_gate.result, GateResult::Waits);
+        assert_eq!(msg_gate.offences.len(), 2);
+        assert!(
+            msg_gate
+                .offences
+                .iter()
+                .all(|offence| offence.problem == "public-privacy-leak")
+        );
+
+        let planned_private = plan
+            .pull_requests
+            .iter()
+            .find(|pr| pr.repository == "acme/acme-private-ops")
+            .ok_or("missing private PR")?;
+        assert_eq!(planned_private.outcome, PrOutcome::Ready);
         Ok(())
     }
 }

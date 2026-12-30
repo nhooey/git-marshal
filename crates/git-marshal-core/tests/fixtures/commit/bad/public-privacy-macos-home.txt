@@ -1,0 +1,4 @@
+Fix path lookup in build script
+
+Point the script at `/Users/alice/code/project/config.yaml` during
+local verification.

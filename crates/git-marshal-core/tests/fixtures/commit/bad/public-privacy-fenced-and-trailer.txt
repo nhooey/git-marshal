@@ -1,0 +1,10 @@
+Capture failure trace and workspace path
+
+Reproduced with the snippet below:
+
+```sh
+cd /Users/alice/code/repo
+cargo test
+```
+
+Source-path: /home/bob/workspace/project

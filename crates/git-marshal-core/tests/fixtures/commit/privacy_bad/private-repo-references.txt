@@ -1,0 +1,7 @@
+Align deployment helper with acme-private-ops
+
+Mirrors the configuration layout from
+https://github.com/acme/secret-infra/pull/9 and remote
+`git@github.com:acme/secret-infra.git`.
+
+See-also: acme-private-ops#14

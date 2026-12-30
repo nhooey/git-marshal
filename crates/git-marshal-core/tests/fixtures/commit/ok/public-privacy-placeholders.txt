@@ -1,0 +1,9 @@
+Document portable paths and generic placeholders
+
+Use repo-relative paths, `~/code/project`, or `$HOME/.config/app` in
+commit messages. Generic placeholders such as `/Users/<user>/repo`,
+`/home/<user>/work`, `/home/user/project`, `/Users/user/project`,
+`/home/example/demo`, `/Users/Shared/cache`, and
+`/home/linuxbrew/.linuxbrew/bin` remain allowed alongside bare `/Users/`
+and `/home/` prefixes, REST paths like `/users/octocat`, relative
+`./home/docs`, and `https://example.com/home/guide`.

@@ -27,6 +27,8 @@ use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::commit::{DEFAULT_ALLOWED_HOME_NAMES, PublicPrivacyConfig};
+
 /// Application identifier used for XDG discovery and `GIT_MARSHAL__*` environment overrides.
 pub const APP_NAME: &str = "git-marshal";
 
@@ -46,6 +48,87 @@ pub struct GitMarshalConfig {
     /// Stack build defaults (`stack.on-lock-file`).
     #[serde(default)]
     pub stack: StackConfig,
+    /// Public-repository commit and pull-request privacy checks (`privacy.*`).
+    #[serde(default)]
+    pub privacy: PrivacyConfig,
+}
+
+/// Visibility policy mode under `privacy.visibility`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PrivacyVisibility {
+    /// Detect visibility automatically and fail closed (enforce public checks)
+    /// when visibility is unknown.
+    #[default]
+    Auto,
+    /// Always enforce public-repository privacy checks (use for private
+    /// repositories staged for future public release).
+    Public,
+    /// Treat the repository as confirmed private unless listed in
+    /// `privacy.staged-public-repositories` or reported public by the forge.
+    Private,
+    /// Disable public-repository privacy checks.
+    Off,
+}
+
+/// Public-repository privacy configuration under top-level `privacy:`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct PrivacyConfig {
+    /// Visibility policy mode (`auto`, `public`, `private`, or `off`).
+    #[serde(default)]
+    pub visibility: PrivacyVisibility,
+    /// Detect host-specific local home directory paths (`/Users/<name>`,
+    /// `/home/<name>`, and Windows `<drive>:\Users\<name>`) in public repos.
+    #[serde(default = "default_true")]
+    pub check_home_paths: bool,
+    /// Non-personal or generic documentation home-directory usernames exempted
+    /// from local home-path detection (ASCII case-insensitive).
+    #[serde(default = "default_allowed_home_names")]
+    pub allowed_home_names: Vec<String>,
+    /// Private repository names or `owner/name` slugs forbidden in public
+    /// commits and mirrored pull requests.
+    #[serde(default)]
+    pub private_repositories: Vec<String>,
+    /// Currently-private repositories staged for future public release whose
+    /// own commits and pull requests must remain public-clean.
+    #[serde(default)]
+    pub staged_public_repositories: Vec<String>,
+}
+
+impl Default for PrivacyConfig {
+    fn default() -> Self {
+        Self {
+            visibility: PrivacyVisibility::Auto,
+            check_home_paths: true,
+            allowed_home_names: default_allowed_home_names(),
+            private_repositories: Vec::new(),
+            staged_public_repositories: Vec::new(),
+        }
+    }
+}
+
+impl PrivacyConfig {
+    /// Converts this configuration section into a pure [`PublicPrivacyConfig`]
+    /// for `git-marshal-core::commit`.
+    #[must_use]
+    pub fn to_public_privacy_config(&self) -> PublicPrivacyConfig {
+        PublicPrivacyConfig::default()
+            .with_check_home_paths(self.check_home_paths)
+            .with_allowed_home_names(self.allowed_home_names.iter().cloned())
+            .with_private_repositories(self.private_repositories.iter().cloned())
+    }
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+fn default_allowed_home_names() -> Vec<String> {
+    DEFAULT_ALLOWED_HOME_NAMES
+        .iter()
+        .map(|name| (*name).to_owned())
+        .collect()
 }
 
 /// Stack build configuration under top-level `stack:`.
@@ -191,6 +274,34 @@ impl GitMarshalConfig {
                 return Err(GitMarshalAuthError::Validation(
                     "`stack.on-lock-file` must not contain NUL bytes".to_owned(),
                 ));
+            }
+        }
+
+        for (field, entries) in [
+            (
+                "privacy.allowed-home-names",
+                &self.privacy.allowed_home_names,
+            ),
+            (
+                "privacy.private-repositories",
+                &self.privacy.private_repositories,
+            ),
+            (
+                "privacy.staged-public-repositories",
+                &self.privacy.staged_public_repositories,
+            ),
+        ] {
+            for entry in entries {
+                if entry.trim().is_empty() {
+                    return Err(GitMarshalAuthError::Validation(format!(
+                        "`{field}` entries must be non-empty"
+                    )));
+                }
+                if entry.contains('\0') {
+                    return Err(GitMarshalAuthError::Validation(format!(
+                        "`{field}` entries must not contain NUL bytes"
+                    )));
+                }
             }
         }
 
@@ -930,10 +1041,16 @@ mod tests {
             vec!["env", "secretspec"]
         );
         assert_eq!(cfg.capabilities.command_elevator, vec!["secretspec"]);
+        assert_eq!(cfg.privacy, PrivacyConfig::default());
+        assert_eq!(
+            cfg.privacy.to_public_privacy_config(),
+            PublicPrivacyConfig::default()
+        );
 
         let rendered = cfg.to_yaml()?;
         assert!(rendered.contains("plugins:"));
         assert!(rendered.contains("capabilities:"));
+        assert!(rendered.contains("privacy:"));
         Ok(())
     }
 
@@ -1186,6 +1303,49 @@ mod tests {
             assert!(is_executable_file(&link_op));
         }
 
+        Ok(())
+    }
+
+    #[test]
+    fn privacy_config_supports_sparse_overrides_env_vars_and_validates_entries()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut env_map = BTreeMap::new();
+        env_map.insert(
+            "GIT_MARSHAL__PRIVACY__VISIBILITY".to_owned(),
+            "public".to_owned(),
+        );
+        let mut spec = LoadSpec::new(APP_NAME, SHIPPED_DEFAULTS_YAML, &env_map, &[]);
+        spec.user_yaml = Some(NamedYaml {
+            label: "user: config.yaml",
+            yaml: "privacy:\n  allowed-home-names: [Shared, demo]\n  private-repositories: [acme-private-ops]\n  staged-public-repositories: [acme/future-oss]\n",
+        });
+        let loaded = load_config_from(&spec)?;
+        assert_eq!(loaded.value.privacy.visibility, PrivacyVisibility::Public);
+        assert!(loaded.value.privacy.check_home_paths);
+        assert_eq!(
+            loaded.value.privacy.allowed_home_names,
+            vec!["Shared", "demo"]
+        );
+        assert_eq!(
+            loaded.value.privacy.private_repositories,
+            vec!["acme-private-ops"]
+        );
+        assert_eq!(
+            loaded.value.privacy.staged_public_repositories,
+            vec!["acme/future-oss"]
+        );
+
+        // Blank entries are rejected by semantic validation.
+        let empty_env = BTreeMap::new();
+        let mut invalid_spec = LoadSpec::new(APP_NAME, SHIPPED_DEFAULTS_YAML, &empty_env, &[]);
+        invalid_spec.user_yaml = Some(NamedYaml {
+            label: "user: config.yaml",
+            yaml: "privacy:\n  private-repositories: [\"  \"]\n",
+        });
+        assert!(matches!(
+            load_config_from(&invalid_spec),
+            Err(GitMarshalAuthError::Validation(_))
+        ));
         Ok(())
     }
 }

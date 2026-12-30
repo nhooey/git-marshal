@@ -9,7 +9,9 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::sync::policy::{RangeCommit, SingleCommitPolicy};
-use crate::sync::{RenderOptions, SyncError, SyncOutcome, SyncRequest, sync_pull_request};
+use crate::sync::{
+    RenderOptions, SyncError, SyncOutcome, SyncRequest, render_commits, sync_pull_request,
+};
 
 /// Backup JSON written before rewriting a pull request, enabling idempotent
 /// resumption after an interrupted run.
@@ -184,6 +186,14 @@ pub fn execute_rewrite<F: Forge, E: RewriteEdge>(
             number: request.pr_number,
         });
     }
+
+    let _ = render_commits(
+        request.commits,
+        request.repo,
+        &live_pr.base_ref,
+        request.render_opts,
+        request.single_commit_policy,
+    )?;
 
     if request.dry_run {
         return Ok(RewriteOutcome::DryRun {

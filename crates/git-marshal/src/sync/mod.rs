@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use git_marshal_core::attribution;
+use git_marshal_core::commit::{PublicPrivacyConfig, lint_public_privacy};
 use git_marshal_core::forge::{
     CheckConclusion, CheckRun, CreatePullRequest, Forge, ForgeError, PullRequest, RepoId,
     UpdatePullRequest,
@@ -48,6 +49,7 @@ pub struct RenderOptions {
     pub attribution: AttributionPolicy,
     pub verbatim: bool,
     pub allow_merge_commits: bool,
+    pub public_privacy: Option<PublicPrivacyConfig>,
 }
 
 /// Result of checking an open pull request against its commit range.
@@ -215,6 +217,8 @@ pub enum SyncError {
     EmptyRange,
     #[error("refused commit range:\n{0}")]
     InvalidRange(String),
+    #[error("refused public-repository privacy leak(s):\n{0}")]
+    PublicPrivacyLeak(String),
     #[error("{0}")]
     SingleCommitRefused(String),
     #[error(
@@ -257,7 +261,10 @@ impl SyncError {
             | Self::ChecksNotGreen { .. }
             | Self::DraftTransitionPermissionDenied { .. }
             | Self::Forge(_) => 1,
-            Self::EmptyRange | Self::InvalidRange(_) | Self::HeadBranchNotPushed { .. } => 2,
+            Self::EmptyRange
+            | Self::InvalidRange(_)
+            | Self::PublicPrivacyLeak(_)
+            | Self::HeadBranchNotPushed { .. } => 2,
             Self::SingleCommitRefused(_) => 4,
         }
     }
@@ -326,6 +333,13 @@ pub fn render_commits(
         return Err(SyncError::InvalidRange(problems.join("\n")));
     }
 
+    if let Some(ref privacy) = render_opts.public_privacy {
+        let leak_messages = collect_commit_range_privacy_leaks(commits, privacy);
+        if !leak_messages.is_empty() {
+            return Err(SyncError::PublicPrivacyLeak(leak_messages.join("\n")));
+        }
+    }
+
     let warnings = match multi_commit_verdict(commits, single_commit_policy, base_branch) {
         MultiCommitVerdict::Ok => Vec::new(),
         MultiCommitVerdict::Warn(warning) => vec![warning],
@@ -377,6 +391,17 @@ pub fn render_commits(
 
     let full_body = footer::assemble(&above, &head.sha, attribution_line.as_deref());
 
+    if let Some(ref privacy) = render_opts.public_privacy {
+        let rendered_text = format!("{}\n\n{full_body}", lead.subject);
+        let rendered_leaks: Vec<String> = lint_public_privacy(&rendered_text, privacy)
+            .into_iter()
+            .map(|violation| violation.format_skill_message())
+            .collect();
+        if !rendered_leaks.is_empty() {
+            return Err(SyncError::PublicPrivacyLeak(rendered_leaks.join("\n")));
+        }
+    }
+
     Ok((
         RenderedPr {
             title: lead.subject.clone(),
@@ -384,6 +409,47 @@ pub fn render_commits(
         },
         warnings,
     ))
+}
+
+fn collect_commit_range_privacy_leaks(
+    commits: &[RangeCommit],
+    privacy: &PublicPrivacyConfig,
+) -> Vec<String> {
+    commits
+        .iter()
+        .flat_map(|commit| {
+            let short_sha = commit.sha.get(..7).unwrap_or(&commit.sha);
+            let full_message = reconstruct_commit_text(commit);
+            lint_public_privacy(&full_message, privacy)
+                .into_iter()
+                .map(move |violation| violation.format_skill_message_for_commit(short_sha))
+        })
+        .collect()
+}
+
+fn reconstruct_commit_text(commit: &RangeCommit) -> String {
+    let body = if !commit.raw_body.trim().is_empty() {
+        Some(commit.raw_body.as_str())
+    } else {
+        commit.body.as_deref()
+    };
+    let trailer_block = (!commit.trailers.is_empty()).then(|| {
+        commit
+            .trailers
+            .iter()
+            .map(|trailer| format!("{}: {}", trailer.key, trailer.value))
+            .collect::<Vec<_>>()
+            .join("\n")
+    });
+
+    match (body, trailer_block) {
+        (Some(body_text), Some(trailers)) if !body_text.contains(&trailers) => {
+            format!("{}\n\n{body_text}\n\n{trailers}", commit.subject)
+        }
+        (Some(body_text), _) => format!("{}\n\n{body_text}", commit.subject),
+        (None, Some(trailers)) => format!("{}\n\n{trailers}", commit.subject),
+        (None, None) => commit.subject.clone(),
+    }
 }
 
 /// Inputs for [`check_pull_request`].
@@ -1306,6 +1372,13 @@ across two lines without ending a sentence.
             self.inner.has_pull_request_history(repo)
         }
 
+        fn get_repository_visibility(
+            &self,
+            repo: &RepoId,
+        ) -> Result<git_marshal_core::forge::RepoVisibility, ForgeError> {
+            self.inner.get_repository_visibility(repo)
+        }
+
         fn create_pull_request(
             &mut self,
             repo: &RepoId,
@@ -1449,6 +1522,288 @@ across two lines without ending a sentence.
                 .to_string()
                 .contains("title and body were already synced")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn sync_blocks_public_privacy_leak_before_push_and_exempts_confirmed_private_repo()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::cell::Cell;
+        use std::collections::BTreeSet;
+
+        use crate::privacy::resolve_forge_public_privacy_with;
+        use git_marshal_core::forge::RepoVisibility;
+        use git_marshal_core::forge::auth::{PrivacyConfig, PrivacyVisibility};
+
+        struct RecordingRemote {
+            exists: bool,
+            pushed: Vec<String>,
+        }
+        impl RemoteBranchEdge for RecordingRemote {
+            fn remote_branch_exists(&self, _remote: &str, _branch: &str) -> Result<bool, String> {
+                Ok(self.exists)
+            }
+            fn push_branch(&mut self, _remote: &str, branch: &str) -> Result<(), String> {
+                self.pushed.push(branch.to_owned());
+                self.exists = true;
+                Ok(())
+            }
+        }
+
+        struct VisibilityErrorForge {
+            inner: FakeForge,
+            visibility_calls: Cell<usize>,
+        }
+        impl Forge for VisibilityErrorForge {
+            fn get_pull_request(
+                &self,
+                repo: &RepoId,
+                number: PrNumber,
+            ) -> Result<PullRequest, ForgeError> {
+                self.inner.get_pull_request(repo, number)
+            }
+            fn list_open_pull_requests(
+                &self,
+                repo: &RepoId,
+            ) -> Result<Vec<PullRequest>, ForgeError> {
+                self.inner.list_open_pull_requests(repo)
+            }
+            fn has_pull_request_history(&self, repo: &RepoId) -> Result<bool, ForgeError> {
+                self.inner.has_pull_request_history(repo)
+            }
+            fn get_repository_visibility(
+                &self,
+                _repo: &RepoId,
+            ) -> Result<RepoVisibility, ForgeError> {
+                self.visibility_calls.set(self.visibility_calls.get() + 1);
+                Err(ForgeError::Api("HTTP 503: Service Unavailable".to_owned()))
+            }
+            fn create_pull_request(
+                &mut self,
+                repo: &RepoId,
+                request: &CreatePullRequest,
+            ) -> Result<PullRequest, ForgeError> {
+                self.inner.create_pull_request(repo, request)
+            }
+            fn update_pull_request(
+                &mut self,
+                repo: &RepoId,
+                number: PrNumber,
+                update: &UpdatePullRequest,
+            ) -> Result<PullRequest, ForgeError> {
+                self.inner.update_pull_request(repo, number, update)
+            }
+            fn set_pull_request_draft(
+                &mut self,
+                repo: &RepoId,
+                number: PrNumber,
+                is_draft: bool,
+            ) -> Result<PullRequest, ForgeError> {
+                self.inner.set_pull_request_draft(repo, number, is_draft)
+            }
+            fn add_comment(
+                &mut self,
+                repo: &RepoId,
+                number: PrNumber,
+                body: &str,
+            ) -> Result<git_marshal_core::forge::IssueComment, ForgeError> {
+                self.inner.add_comment(repo, number, body)
+            }
+        }
+
+        let cache_dir = tempfile::tempdir()?;
+        let cache_path = cache_dir.path().join("repo-visibility.json");
+        let no_extra = BTreeSet::new();
+
+        let public_repo = RepoId::parse("acme/public-cli")?;
+        let private_repo = RepoId::parse("acme/acme-private-ops")?;
+        let staged_repo = RepoId::parse("acme/staged-public-tool")?;
+
+        let privacy_cfg = PrivacyConfig {
+            private_repositories: vec![
+                "acme-private-ops".to_owned(),
+                "acme/secret-infra".to_owned(),
+                "acme/staged-public-tool".to_owned(),
+                "staged-public-tool".to_owned(),
+            ],
+            staged_public_repositories: vec!["acme/staged-public-tool".to_owned()],
+            ..PrivacyConfig::default()
+        };
+
+        let leaky_commits = vec![one_commit(
+            "abcdef1234567",
+            "Sync helper with acme-private-ops",
+            "Tested under `/Users/alice/code/repo`.",
+        )];
+
+        // 1. Public repo blocks before pushing or mutating the forge.
+        let mut public_forge =
+            FakeForge::new().with_repo_visibility(public_repo.clone(), RepoVisibility::Public);
+        let mut remote = RecordingRemote {
+            exists: false,
+            pushed: Vec::new(),
+        };
+        let public_opts = RenderOptions {
+            public_privacy: resolve_forge_public_privacy_with(
+                &public_forge,
+                &public_repo,
+                &privacy_cfg,
+                None,
+                Some(&cache_path),
+                &no_extra,
+                None,
+            ),
+            ..RenderOptions::default()
+        };
+        let err = sync_pull_request_with_remote(
+            &mut public_forge,
+            &mut remote,
+            &SyncRequest {
+                repo: &public_repo,
+                head_ref: "feat-leak",
+                base_ref: "master",
+                explicit_pr: None,
+                commits: &leaky_commits,
+                render_opts: &public_opts,
+                single_commit_policy: &SingleCommitPolicy::default(),
+                draft: false,
+                saved_backup_path: None,
+                saved_backup_text: None,
+                force: false,
+            },
+            true,
+            DraftAction::Keep,
+        )
+        .err()
+        .ok_or("expected SyncError::PublicPrivacyLeak for public repo")?;
+        assert!(matches!(err, SyncError::PublicPrivacyLeak(_)));
+        assert_eq!(err.exit_code(), 2);
+        assert!(err.to_string().contains("acme-private-ops"));
+        assert!(err.to_string().contains("/Users/alice"));
+        assert!(remote.pushed.is_empty());
+        assert!(public_forge.recorded_actions().is_empty());
+
+        // 2. Confirmed private repo exempts cross-private-repo references.
+        let mut private_forge =
+            FakeForge::new().with_repo_visibility(private_repo.clone(), RepoVisibility::Private);
+        let private_opts = RenderOptions {
+            public_privacy: resolve_forge_public_privacy_with(
+                &private_forge,
+                &private_repo,
+                &privacy_cfg,
+                None,
+                Some(&cache_path),
+                &no_extra,
+                None,
+            ),
+            ..RenderOptions::default()
+        };
+        assert_eq!(private_opts.public_privacy, None);
+        let (created, _) = sync_pull_request(
+            &mut private_forge,
+            &SyncRequest {
+                repo: &private_repo,
+                head_ref: "feat-private",
+                base_ref: "master",
+                explicit_pr: None,
+                commits: &leaky_commits,
+                render_opts: &private_opts,
+                single_commit_policy: &SingleCommitPolicy::default(),
+                draft: false,
+                saved_backup_path: None,
+                saved_backup_text: None,
+                force: false,
+            },
+        )?;
+        assert!(matches!(created, SyncOutcome::Created { .. }));
+
+        // 3. Staged-public repo stays public-clean even when forge reports Private,
+        // allows self-references and auto-linkified `path:line` blob URLs, and
+        // still blocks *other* private repos.
+        let staged_forge =
+            FakeForge::new().with_repo_visibility(staged_repo.clone(), RepoVisibility::Private);
+        let staged_privacy = resolve_forge_public_privacy_with(
+            &staged_forge,
+            &staged_repo,
+            &privacy_cfg,
+            None,
+            Some(&cache_path),
+            &no_extra,
+            None,
+        );
+        assert!(staged_privacy.is_some());
+        let staged_opts = RenderOptions {
+            public_privacy: staged_privacy,
+            ..RenderOptions::default()
+        };
+        let self_ref_commits = vec![one_commit(
+            "abcdef1234567",
+            "Tighten staged-public-tool parser",
+            "Document `src/lib.rs:42` in `staged-public-tool`.",
+        )];
+        let (rendered, _) = render_commits(
+            &self_ref_commits,
+            &staged_repo,
+            "master",
+            &staged_opts,
+            &SingleCommitPolicy::default(),
+        )?;
+        assert!(rendered.body.contains(
+            "https://github.com/acme/staged-public-tool/blob/abcdef1234567/src/lib.rs#L42"
+        ));
+        let other_private_commits = vec![one_commit(
+            "abcdef1234567",
+            "Reference acme-private-ops helper",
+            "Still blocks other private repositories.",
+        )];
+        assert!(matches!(
+            render_commits(
+                &other_private_commits,
+                &staged_repo,
+                "master",
+                &staged_opts,
+                &SingleCommitPolicy::default(),
+            ),
+            Err(SyncError::PublicPrivacyLeak(_))
+        ));
+
+        // 4. Forge visibility lookup failure fails closed.
+        let err_forge = VisibilityErrorForge {
+            inner: FakeForge::new(),
+            visibility_calls: Cell::new(0),
+        };
+        assert!(
+            resolve_forge_public_privacy_with(
+                &err_forge,
+                &public_repo,
+                &privacy_cfg,
+                None,
+                Some(&cache_path),
+                &no_extra,
+                None,
+            )
+            .is_some()
+        );
+        assert_eq!(err_forge.visibility_calls.get(), 1);
+
+        // 5. `PrivacyVisibility::Off` short-circuits before querying the forge.
+        let off_cfg = PrivacyConfig {
+            visibility: PrivacyVisibility::Off,
+            ..privacy_cfg
+        };
+        assert_eq!(
+            resolve_forge_public_privacy_with(
+                &err_forge,
+                &public_repo,
+                &off_cfg,
+                None,
+                Some(&cache_path),
+                &no_extra,
+                None,
+            ),
+            None
+        );
+        assert_eq!(err_forge.visibility_calls.get(), 1);
         Ok(())
     }
 }

@@ -79,6 +79,17 @@ impl LocalRepo {
         self.repo.workdir()
     }
 
+    /// Reads an optional `git-marshal.visibility` setting from git config
+    /// (`auto`, `public`, `staged-public`, `private`, or `off`).
+    #[must_use]
+    pub fn local_visibility_override(&self) -> Option<String> {
+        self.repo
+            .config_snapshot()
+            .string("git-marshal.visibility")
+            .map(|val| val.to_str_lossy().trim().to_owned())
+            .filter(|val| !val.is_empty())
+    }
+
     /// Returns the short name of the currently checked-out branch.
     ///
     /// # Errors

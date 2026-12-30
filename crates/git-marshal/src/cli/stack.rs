@@ -8,9 +8,13 @@ use git_marshal_core::journal::JournalFile;
 use jiff::Timestamp;
 
 use crate::cli::common::{
-    CliAuthOverrides, build_github_forge_and_child_env, load_single_commit_policy, resolve_repo_arg,
+    CliAuthOverrides, build_github_forge_and_child_env, load_privacy_config,
+    load_single_commit_policy, resolve_repo_arg,
 };
 use crate::git::LocalRepo;
+use crate::privacy::{
+    parse_visibility_setting, resolve_forge_public_privacy, resolve_offline_public_privacy,
+};
 use crate::stack::build::{GitStackWorktreeEdge, StackBuildConfig, StackBuildOutcome, build_stack};
 use crate::stack::model::{
     RECOVERABLE_STOP_EXIT_CODE, StackJournalEvent, StackJournalState, StackPlanFile,
@@ -163,22 +167,28 @@ fn run_stack_build(
     };
 
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let effective_on_lock_file = match on_lock_file {
-        Some(cmd) => Some(cmd.to_owned()),
-        None => {
-            let repo_root = LocalRepo::discover(&cwd)
-                .ok()
-                .and_then(|local| local.workdir().map(Path::to_path_buf))
-                .unwrap_or_else(|| cwd.clone());
-            match load_config_xdg(None, Some(&repo_root), &auth_overrides.cli_sets) {
-                Ok(cfg) => cfg.value.stack.on_lock_file,
-                Err(err) => {
-                    eprintln!("{err}");
-                    return 2;
-                }
-            }
+    let local = LocalRepo::discover(&cwd).ok();
+    let repo_root = local
+        .as_ref()
+        .and_then(|repo| repo.workdir().map(Path::to_path_buf))
+        .unwrap_or_else(|| cwd.clone());
+    let loaded_cfg = match load_config_xdg(None, Some(&repo_root), &auth_overrides.cli_sets) {
+        Ok(cfg) => cfg.value,
+        Err(err) => {
+            eprintln!("{err}");
+            return 2;
         }
     };
+    let effective_on_lock_file = on_lock_file
+        .map(str::to_owned)
+        .or(loaded_cfg.stack.on_lock_file);
+    let repo_id = local.as_ref().and_then(|repo| repo.origin_repo_id().ok());
+    let local_git_visibility = local
+        .as_ref()
+        .and_then(LocalRepo::local_visibility_override)
+        .and_then(|raw_vis| parse_visibility_setting(&raw_vis));
+    let public_privacy =
+        resolve_offline_public_privacy(&loaded_cfg.privacy, repo_id.as_ref(), local_git_visibility);
 
     let mut edge = match worktree {
         Some(path) => GitStackWorktreeEdge::new(&cwd, path),
@@ -195,6 +205,7 @@ fn run_stack_build(
         test_command: test_command.map(str::to_owned),
         max_tests,
         on_lock_file: effective_on_lock_file,
+        public_privacy,
     };
 
     match build_stack(
@@ -264,12 +275,30 @@ fn run_stack_publish(
                 return 1;
             }
         };
+    let privacy_config = match load_privacy_config(&cwd, auth_overrides) {
+        Ok(cfg) => cfg,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return 2;
+        }
+    };
+    let local_git_visibility = local
+        .local_visibility_override()
+        .and_then(|raw_vis| parse_visibility_setting(&raw_vis));
     let mut edge = CliStackPublishEdge::with_child_env(&cwd, child_env);
     let backups = backup_dir.map_or_else(
         || std::env::temp_dir().join("git-marshal-stack-backups"),
         Path::to_path_buf,
     );
-    let render_opts = RenderOptions::default();
+    let render_opts = RenderOptions {
+        public_privacy: resolve_forge_public_privacy(
+            &forge,
+            &repo,
+            &privacy_config,
+            local_git_visibility,
+        ),
+        ..RenderOptions::default()
+    };
     let policy = load_single_commit_policy(&cwd);
 
     match publish_stack(

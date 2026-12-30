@@ -182,6 +182,7 @@ fn post_tool_use_handles_claude_and_antigravity_push_amend_and_dedup()
         )],
         push_mode: PushMode::Mode2,
         single_commit_policy: SingleCommitPolicy::default(),
+        public_privacy: None,
     };
 
     // 1. Claude Code `Bash` push -> re-syncs PR and emits watcher reminder.
