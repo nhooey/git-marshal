@@ -36,6 +36,7 @@ cli-plugin-config = { git = "https://github.com/nhooey/cli-plugins.git", rev = "
 cli-plugin-env = { git = "https://github.com/nhooey/cli-plugins.git", rev = "39f5b37e0c4533a5a97b4aad6ed7f86daff03742" }
 cli-plugin-secretspec = { git = "https://github.com/nhooey/cli-plugins.git", rev = "39f5b37e0c4533a5a97b4aad6ed7f86daff03742" }
 comrak = { version = "0.39", default-features = false }
+etcetera = "0.8"
 git-marshal-core = { path = "crates/git-marshal-core" }
 gix = { version = "0.90", default-features = false, features = [
   "sha1",

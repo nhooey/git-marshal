@@ -13,6 +13,7 @@ workspace = true
 [dependencies]
 clap.workspace = true
 comrak.workspace = true
+etcetera.workspace = true
 git-marshal-core.workspace = true
 gix.workspace = true
 jiff.workspace = true
