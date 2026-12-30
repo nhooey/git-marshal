@@ -1149,6 +1149,13 @@ mod tests {
             Ok(Vec::new())
         }
 
+        fn get_repository_visibility(
+            &self,
+            _repo: &RepoId,
+        ) -> Result<git_marshal_core::forge::RepoVisibility, ForgeError> {
+            Ok(git_marshal_core::forge::RepoVisibility::Public)
+        }
+
         fn has_pull_request_history(&self, _repo: &RepoId) -> Result<bool, ForgeError> {
             Ok(false)
         }

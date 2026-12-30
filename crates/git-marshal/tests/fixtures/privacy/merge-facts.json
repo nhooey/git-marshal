@@ -1,0 +1,100 @@
+{
+  "owner": "acme",
+  "after": [],
+  "repositories": [
+    {
+      "repository": "acme/public-cli",
+      "default_branch": "master",
+      "default_tip": "0000000",
+      "checkout": "/tmp/public-cli",
+      "checkout_error": null,
+      "isPrivate": false
+    },
+    {
+      "repository": "acme/acme-private-ops",
+      "default_branch": "master",
+      "default_tip": "0000000",
+      "checkout": "/tmp/acme-private-ops",
+      "checkout_error": null,
+      "isPrivate": true
+    },
+    {
+      "repository": "acme/unknown-repo",
+      "default_branch": "master",
+      "default_tip": "0000000",
+      "checkout": "/tmp/unknown-repo",
+      "checkout_error": null
+    }
+  ],
+  "pull_requests": [
+    {
+      "repository": "acme/public-cli",
+      "number": 1,
+      "title": "Sync config helper",
+      "selected": true,
+      "state": "open",
+      "draft": false,
+      "head_branch": "feat-leak",
+      "head_commit": "1111111",
+      "base_branch": "master",
+      "stack": null,
+      "mergeable": "mergeable",
+      "checks": "passing",
+      "depends_on": [],
+      "changed_files": ["src/lib.rs"],
+      "locked_inputs": [],
+      "commits": [
+        {
+          "commit": "1111111",
+          "message": "Sync config helper\n\nMatches acme-private-ops layout."
+        }
+      ]
+    },
+    {
+      "repository": "acme/acme-private-ops",
+      "number": 2,
+      "title": "Update acme-private-ops rules",
+      "selected": true,
+      "state": "open",
+      "draft": false,
+      "head_branch": "feat-private",
+      "head_commit": "2222222",
+      "base_branch": "master",
+      "stack": null,
+      "mergeable": "mergeable",
+      "checks": "passing",
+      "depends_on": [],
+      "changed_files": ["rules.nix"],
+      "locked_inputs": [],
+      "commits": [
+        {
+          "commit": "2222222",
+          "message": "Update acme-private-ops rules\n\nCross-references acme/secret-infra."
+        }
+      ]
+    },
+    {
+      "repository": "acme/unknown-repo",
+      "number": 3,
+      "title": "Fix local path lookup",
+      "selected": true,
+      "state": "open",
+      "draft": false,
+      "head_branch": "feat-unknown",
+      "head_commit": "3333333",
+      "base_branch": "master",
+      "stack": null,
+      "mergeable": "mergeable",
+      "checks": "passing",
+      "depends_on": [],
+      "changed_files": ["src/main.rs"],
+      "locked_inputs": [],
+      "commits": [
+        {
+          "commit": "3333333",
+          "message": "Fix local path lookup\n\nTested in `/Users/alice/code/repo`."
+        }
+      ]
+    }
+  ]
+}

@@ -3,6 +3,7 @@
 
 use std::fmt;
 
+use git_marshal_core::forge::RepoVisibility;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
 
@@ -126,6 +127,25 @@ pub struct RepoFacts {
     pub checkout: Option<String>,
     #[serde(default)]
     pub checkout_error: Option<String>,
+    /// Optional explicit forge visibility (`public` or `private`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visibility: Option<RepoVisibility>,
+    /// Optional boolean forge privacy flag (`is_private` / `isPrivate`).
+    #[serde(default, alias = "isPrivate", skip_serializing_if = "Option::is_none")]
+    pub is_private: Option<bool>,
+}
+
+impl RepoFacts {
+    /// Returns the explicit forge visibility recorded in facts, if present.
+    #[must_use]
+    pub const fn resolved_visibility(&self) -> Option<RepoVisibility> {
+        match (self.visibility, self.is_private) {
+            (Some(vis), _) => Some(vis),
+            (None, Some(true)) => Some(RepoVisibility::Private),
+            (None, Some(false)) => Some(RepoVisibility::Public),
+            (None, None) => None,
+        }
+    }
 }
 
 /// Pull request lifecycle state in facts.

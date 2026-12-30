@@ -8,17 +8,18 @@ use git_marshal_core::stack::PrNumber;
 use crate::body::edit::{EditBodyOutcome, edit_body_optimistic};
 use crate::cli::common::{
     CliAuthOverrides, CommonSyncArgs, build_github_forge, build_render_options, load_git_context,
-    load_single_commit_policy, resolve_repo_arg,
+    load_privacy_config, load_single_commit_policy, resolve_repo_arg,
 };
 use crate::close::{CliCloseArchiveEdge, CloseOutcome, CloseRequest, execute_close};
 use crate::git::LocalRepo;
+use crate::privacy::{resolve_forge_public_privacy, resolve_offline_public_privacy};
 use crate::rewrite::{CliRewriteEdge, RewriteOutcome, RewriteRequest, execute_rewrite};
 use crate::sync::{
     CheckOutcome, CheckRequest, DraftAction, GitRemoteBranchEdge, SyncOutcome, SyncRequest,
     check_pull_request, render_commits, sync_pull_request_with_remote,
 };
 
-pub(crate) fn run_render(args: &CommonSyncArgs) -> i32 {
+pub(crate) fn run_render(args: &CommonSyncArgs, auth_overrides: &CliAuthOverrides) -> i32 {
     let ctx = match load_git_context(args) {
         Ok(ctx) => ctx,
         Err(msg) => {
@@ -26,7 +27,16 @@ pub(crate) fn run_render(args: &CommonSyncArgs) -> i32 {
             return 2;
         }
     };
-    let render_opts = build_render_options(args);
+    let privacy_config = match load_privacy_config(&ctx.cwd, auth_overrides) {
+        Ok(cfg) => cfg,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return 2;
+        }
+    };
+    let mut render_opts = build_render_options(args);
+    render_opts.public_privacy =
+        resolve_offline_public_privacy(&privacy_config, Some(&ctx.repo), ctx.local_git_visibility);
     let policy = load_single_commit_policy(&ctx.cwd);
 
     match render_commits(
@@ -68,7 +78,16 @@ pub(crate) fn run_check(args: &CommonSyncArgs, auth_overrides: &CliAuthOverrides
             return 1;
         }
     };
-    let render_opts = build_render_options(args);
+    let privacy_config = match load_privacy_config(&ctx.cwd, auth_overrides) {
+        Ok(cfg) => cfg,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return 2;
+        }
+    };
+    let mut render_opts = build_render_options(args);
+    render_opts.public_privacy =
+        resolve_forge_public_privacy(&forge, &ctx.repo, &privacy_config, ctx.local_git_visibility);
     let policy = load_single_commit_policy(&ctx.cwd);
 
     match check_pull_request(
@@ -164,8 +183,17 @@ pub(crate) fn run_sync(
             return 1;
         }
     };
+    let privacy_config = match load_privacy_config(&ctx.cwd, auth_overrides) {
+        Ok(cfg) => cfg,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return 2;
+        }
+    };
     let mut remote_edge = GitRemoteBranchEdge::new(&ctx.cwd);
-    let render_opts = build_render_options(args);
+    let mut render_opts = build_render_options(args);
+    render_opts.public_privacy =
+        resolve_forge_public_privacy(&forge, &ctx.repo, &privacy_config, ctx.local_git_visibility);
     let policy = load_single_commit_policy(&ctx.cwd);
 
     let draft_action = if draft {
@@ -363,8 +391,17 @@ pub(crate) fn run_rewrite(
             return 1;
         }
     };
+    let privacy_config = match load_privacy_config(&ctx.cwd, auth_overrides) {
+        Ok(cfg) => cfg,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return 2;
+        }
+    };
     let mut edge = CliRewriteEdge::new(&ctx.cwd);
-    let render_opts = build_render_options(args);
+    let mut render_opts = build_render_options(args);
+    render_opts.public_privacy =
+        resolve_forge_public_privacy(&forge, &ctx.repo, &privacy_config, ctx.local_git_visibility);
     let policy = load_single_commit_policy(&ctx.cwd);
     let backup_path = backup.map_or_else(
         || {

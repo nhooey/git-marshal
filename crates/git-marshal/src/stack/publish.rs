@@ -17,7 +17,9 @@ use crate::stack::model::{
     PublishedLayerRecord, StackJournalEvent, StackJournalState, StackPlanFile,
 };
 use crate::sync::policy::{RangeCommit, SingleCommitPolicy};
-use crate::sync::{RenderOptions, SyncError, SyncOutcome, SyncRequest, sync_pull_request};
+use crate::sync::{
+    RenderOptions, SyncError, SyncOutcome, SyncRequest, render_commits, sync_pull_request,
+};
 
 /// Errors produced by `git-marshal stack publish`.
 #[derive(Debug, Error)]
@@ -239,6 +241,15 @@ where
                     }
                 }
                 None => {
+                    // Validate commit range and public-privacy policy BEFORE pushing
+                    // the new branch so leaky commits never reach the remote.
+                    let _ = render_commits(
+                        &commits,
+                        request.repo,
+                        base_branch,
+                        request.render_opts,
+                        request.single_commit_policy,
+                    )?;
                     if !request.dry_run {
                         edge.push_new_branch(&layer.branch)?;
                     }

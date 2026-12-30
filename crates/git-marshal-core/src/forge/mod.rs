@@ -47,6 +47,14 @@ impl fmt::Display for RepoId {
     }
 }
 
+/// Repository visibility reported by a forge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RepoVisibility {
+    Public,
+    Private,
+}
+
 /// Lifecycle state of a pull request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -258,6 +266,13 @@ pub trait Forge {
     /// Returns a [`ForgeError`] on transport or API failure.
     fn has_pull_request_history(&self, repo: &RepoId) -> Result<bool, ForgeError>;
 
+    /// Returns whether `repo` is public or private on the forge.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] on transport or API failure.
+    fn get_repository_visibility(&self, repo: &RepoId) -> Result<RepoVisibility, ForgeError>;
+
     /// Creates a new pull request.
     ///
     /// # Errors
@@ -335,6 +350,7 @@ pub enum RecordedAction {
 #[derive(Debug, Clone, Default)]
 pub struct FakeForge {
     pull_requests: BTreeMap<(RepoId, PrNumber), PullRequest>,
+    repo_visibility: BTreeMap<RepoId, RepoVisibility>,
     next_number: BTreeMap<RepoId, u64>,
     next_comment_id: u64,
     actions: Vec<RecordedAction>,
@@ -346,6 +362,7 @@ impl FakeForge {
     pub fn new() -> Self {
         Self {
             pull_requests: BTreeMap::new(),
+            repo_visibility: BTreeMap::new(),
             next_number: BTreeMap::new(),
             next_comment_id: 1,
             actions: Vec::new(),
@@ -365,6 +382,14 @@ impl FakeForge {
                 forge.pull_requests.insert((pr.repo.clone(), pr.number), pr);
                 forge
             })
+    }
+
+    /// Records `visibility` for `repo` (defaults to [`RepoVisibility::Public`]
+    /// when unset).
+    #[must_use]
+    pub fn with_repo_visibility(mut self, repo: RepoId, visibility: RepoVisibility) -> Self {
+        self.repo_visibility.insert(repo, visibility);
+        self
     }
 
     /// Returns all mutations recorded against this fake in order.
@@ -400,6 +425,14 @@ impl Forge for FakeForge {
             .pull_requests
             .keys()
             .any(|(pr_repo, _)| pr_repo == repo))
+    }
+
+    fn get_repository_visibility(&self, repo: &RepoId) -> Result<RepoVisibility, ForgeError> {
+        Ok(self
+            .repo_visibility
+            .get(repo)
+            .copied()
+            .unwrap_or(RepoVisibility::Public))
     }
 
     fn create_pull_request(

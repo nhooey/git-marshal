@@ -1,0 +1,3 @@
+Fix Windows cache path handling
+
+Observed stale cache entries under `C:\Users\alice\AppData\Local`.

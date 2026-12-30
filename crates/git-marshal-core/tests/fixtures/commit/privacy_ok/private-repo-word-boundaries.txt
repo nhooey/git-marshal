@@ -1,0 +1,6 @@
+Refine word boundaries for repository checks
+
+Unrelated names such as `acme-private-ops-public`,
+`superacme-private-ops`, `my_acme-private-ops`, and bare
+`secret-infra` must not trigger false positives when checking public
+repository commit messages.

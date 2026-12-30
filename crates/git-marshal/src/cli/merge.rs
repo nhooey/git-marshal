@@ -1,17 +1,22 @@
 //! CLI handlers for `merge` subcommands.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use clap::Subcommand;
+use git_marshal_core::forge::auth::{PrivacyConfig, load_config_xdg};
 
-use crate::cli::common::{CliAuthOverrides, print_json, read_json};
+use crate::cli::common::{CliAuthOverrides, load_privacy_config, print_json, read_json};
 use crate::merge::executor::{check_merge_auth_preflight, post_merge_sync_checkout};
 use crate::merge::journal::TrainJournal;
 use crate::merge::plan::conflicts::build_conflict_work_file;
-use crate::merge::plan::model::{FactsDocument, MergePlan, TestResults};
-use crate::merge::plan::{build_plan, decide_merges};
+use crate::merge::plan::model::{FactsDocument, MergePlan, RepoFacts, TestResults};
+use crate::merge::plan::{build_plan_with_privacy, decide_merges};
 use crate::merge::test_runner::{
     GitWorktreeWorkspace, TestRunnerConfig, TestRunnerError, run_plan_combined_tests,
+};
+use crate::privacy::{
+    read_local_home_prefix_from_env, read_private_repos_from_env, resolve_merge_repo_public_privacy,
 };
 
 #[derive(Debug, Subcommand)]
@@ -109,7 +114,9 @@ pub(crate) enum MergeJournalCommand {
 
 pub(crate) fn run_merge(action: MergeCommand, auth_overrides: &CliAuthOverrides) -> i32 {
     match action {
-        MergeCommand::Plan { facts, journal } => run_merge_plan(&facts, journal.as_deref()),
+        MergeCommand::Plan { facts, journal } => {
+            run_merge_plan(&facts, journal.as_deref(), auth_overrides)
+        }
         MergeCommand::Decide { plan, results } => run_merge_decide(&plan, &results),
         MergeCommand::Conflicts { results, plan } => run_merge_conflicts(&results, plan.as_deref()),
         MergeCommand::Test {
@@ -137,7 +144,11 @@ pub(crate) fn run_merge(action: MergeCommand, auth_overrides: &CliAuthOverrides)
     }
 }
 
-fn run_merge_plan(facts_path: &Path, journal_path: Option<&Path>) -> i32 {
+fn run_merge_plan(
+    facts_path: &Path,
+    journal_path: Option<&Path>,
+    auth_overrides: &CliAuthOverrides,
+) -> i32 {
     let facts: FactsDocument = match read_json(facts_path, "facts") {
         Ok(doc) => doc,
         Err(msg) => {
@@ -160,7 +171,52 @@ fn run_merge_plan(facts_path: &Path, journal_path: Option<&Path>) -> i32 {
         None => None,
     };
 
-    match build_plan(&facts, prior_state.as_ref()) {
+    // Load the shared baseline with `project_root = None` so `<cwd>/.git-marshal.yaml`
+    // (for example a private control repo) never leaks into other repositories in
+    // `facts.json`. Load per-repository `.git-marshal.yaml` strictly from each
+    // repository's own `checkout` directory when present.
+    let baseline_privacy = match load_config_xdg(None, None, &auth_overrides.cli_sets) {
+        Ok(loaded) => loaded.value.privacy,
+        Err(err) => {
+            eprintln!("{err}");
+            return 2;
+        }
+    };
+    let mut per_repo_privacy: BTreeMap<String, PrivacyConfig> = BTreeMap::new();
+    for repo in &facts.repositories {
+        if let Some(checkout_str) = repo.checkout.as_deref() {
+            let checkout_path = Path::new(checkout_str);
+            if checkout_path.is_dir() {
+                let cfg = match load_privacy_config(checkout_path, auth_overrides) {
+                    Ok(cfg) => cfg,
+                    Err(msg) => {
+                        eprintln!("{msg}");
+                        return 2;
+                    }
+                };
+                per_repo_privacy.insert(repo.repository.clone(), cfg);
+            }
+        }
+    }
+
+    let extra_private_repos = read_private_repos_from_env();
+    let local_home_prefix = read_local_home_prefix_from_env();
+
+    match build_plan_with_privacy(&facts, prior_state.as_ref(), |repo_slug, repo_facts| {
+        let vis = repo_facts.and_then(RepoFacts::resolved_visibility);
+        let checkout = repo_facts
+            .and_then(|r| r.checkout.as_deref())
+            .map(Path::new);
+        let repo_privacy = per_repo_privacy.get(repo_slug).unwrap_or(&baseline_privacy);
+        resolve_merge_repo_public_privacy(
+            repo_privacy,
+            repo_slug,
+            vis,
+            checkout,
+            &extra_private_repos,
+            local_home_prefix.as_deref(),
+        )
+    }) {
         Ok(plan) => print_json(&plan),
         Err(err) => {
             eprintln!("{err}");

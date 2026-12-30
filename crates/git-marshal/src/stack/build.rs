@@ -6,7 +6,9 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use git_marshal_core::commit::{CommitLintPolicy, lint_commit_message, parse_commit_message};
+use git_marshal_core::commit::{
+    CommitLintPolicy, PublicPrivacyConfig, lint_commit_message, parse_commit_message,
+};
 use git_marshal_core::journal::{JournalError, JournalFile};
 use git_marshal_core::stack::StackError;
 use jiff::Timestamp;
@@ -19,7 +21,7 @@ use crate::stack::model::{
 };
 
 /// Configuration for `git-marshal stack build`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StackBuildConfig {
     /// Optional test command executed at the stack tip and during bisection.
     pub test_command: Option<String>,
@@ -27,6 +29,20 @@ pub struct StackBuildConfig {
     pub max_tests: usize,
     /// Optional ecosystem-agnostic lock-file reconciliation command.
     pub on_lock_file: Option<String>,
+    /// Public-repository privacy policy applied when linting layer commits
+    /// (`None` exempts confirmed private repositories).
+    pub public_privacy: Option<PublicPrivacyConfig>,
+}
+
+impl Default for StackBuildConfig {
+    fn default() -> Self {
+        Self {
+            test_command: None,
+            max_tests: 0,
+            on_lock_file: None,
+            public_privacy: Some(PublicPrivacyConfig::default()),
+        }
+    }
 }
 
 /// Outcome of cherry-picking a single layer commit onto the stack worktree.
@@ -214,7 +230,7 @@ pub fn build_stack<E: StackWorktreeEdge>(
         })?;
     }
 
-    let lint_policy = CommitLintPolicy::skill();
+    let lint_policy = CommitLintPolicy::skill().with_public_privacy(config.public_privacy.clone());
 
     enum FoldBreak {
         Error(StackBuildError),

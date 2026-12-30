@@ -191,6 +191,7 @@ mod tests {
                 test_command: Some("true".to_owned()),
                 max_tests: 4,
                 on_lock_file: Some("relock-adapter".to_owned()),
+                ..StackBuildConfig::default()
             },
             Timestamp::UNIX_EPOCH,
         )?;
@@ -320,6 +321,7 @@ mod tests {
                 test_command: Some("cargo test".to_owned()),
                 max_tests: 4,
                 on_lock_file: None,
+                ..StackBuildConfig::default()
             },
             Timestamp::UNIX_EPOCH,
         )?;
@@ -329,6 +331,89 @@ mod tests {
             StackBuildOutcome::Stopped(ref stop)
                 if stop.reason == StopReason::Test && stop.layer_id == "layer-2"
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn publish_stack_blocks_public_privacy_leak_before_pushing_new_branch()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::stack::publish::StackPublishError;
+        use crate::sync::SyncError;
+        use git_marshal_core::commit::PublicPrivacyConfig;
+
+        let dir = tempfile::tempdir()?;
+        let mut journal: JournalFile<StackJournalEvent> =
+            JournalFile::new(dir.path().join("privacy-stop.jsonl"));
+
+        let plan = StackPlanFile {
+            base_branch: "master".to_owned(),
+            layers: vec![PlannedLayer {
+                id: "layer-1".to_owned(),
+                branch: "feat/leak".to_owned(),
+                pr_number: None,
+                source_ref: "src-1".to_owned(),
+                regenerate: None,
+                title: None,
+            }],
+        };
+
+        journal.append(&StackJournalEvent::LayerBuilt {
+            layer_id: "layer-1".to_owned(),
+            branch: "feat/leak".to_owned(),
+            commit_oid: "1111111".to_owned(),
+            subject: "Reference acme-private-ops".to_owned(),
+            recorded_at: Timestamp::UNIX_EPOCH,
+        })?;
+        let state = replay_stack_journal(&journal.read_all()?.entries);
+
+        let repo = RepoId::parse("acme/public-cli")?;
+        let mut forge = FakeForge::new();
+        let mut pub_edge = FakePublishEdge {
+            pushed_new: Vec::new(),
+            linked: Vec::new(),
+        };
+        let render_opts = RenderOptions {
+            public_privacy: Some(
+                PublicPrivacyConfig::default().with_private_repositories(["acme-private-ops"]),
+            ),
+            ..RenderOptions::default()
+        };
+
+        let err = publish_stack(
+            &mut forge,
+            &mut pub_edge,
+            &mut journal,
+            &StackPublishRequest {
+                repo: &repo,
+                plan: &plan,
+                prior_state: &state,
+                backup_dir: dir.path(),
+                render_opts: &render_opts,
+                single_commit_policy: &SingleCommitPolicy::default(),
+                draft_new: false,
+                dry_run: false,
+            },
+            |_base, oid| {
+                Ok(RangeCommit {
+                    sha: oid.to_owned(),
+                    parents: vec!["base000".to_owned()],
+                    subject: "Reference acme-private-ops".to_owned(),
+                    body: Some("Tested in `/Users/alice/code/repo`.".to_owned()),
+                    raw_body: "Tested in `/Users/alice/code/repo`.".to_owned(),
+                    trailers: Vec::new(),
+                })
+            },
+            Timestamp::UNIX_EPOCH,
+        )
+        .err()
+        .ok_or("expected StackPublishError::Sync(SyncError::PublicPrivacyLeak)")?;
+
+        assert!(matches!(
+            err,
+            StackPublishError::Sync(SyncError::PublicPrivacyLeak(_))
+        ));
+        assert!(pub_edge.pushed_new.is_empty());
+        assert!(forge.recorded_actions().is_empty());
         Ok(())
     }
 }

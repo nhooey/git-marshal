@@ -354,7 +354,7 @@ pub fn run() -> i32 {
     };
 
     match command {
-        Command::Render(args) => run_render(&args),
+        Command::Render(args) => run_render(&args, &auth_overrides),
         Command::Sync {
             common,
             draft,
@@ -466,13 +466,19 @@ pub fn run() -> i32 {
             msg_file,
             conventional,
             strict,
-        } => run_commit_msg(&msg_file, conventional, strict),
+        } => run_commit_msg(&msg_file, conventional, strict, &auth_overrides),
         Command::CheckCommits {
             range,
             conventional,
             strict,
             allow_fixup,
-        } => run_check_commits(range.as_deref(), conventional, strict, allow_fixup),
+        } => run_check_commits(
+            range.as_deref(),
+            conventional,
+            strict,
+            allow_fixup,
+            &auth_overrides,
+        ),
         Command::PrePush {
             remote,
             url: _,

@@ -7,7 +7,7 @@ This repository is a Cargo workspace with two crates: `git-marshal-core` (librar
 
 - **`crates/git-marshal-core`:** pure functional core over immutable values plus thin I/O edges.
   - `src/attribution.rs`: `Assisted-by:` trailer parsing, model tier/version ranking, transcript JSONL extraction, commit-message trailer merging, and PR footer formatting (pure).
-  - `src/commit.rs`: commit-message parser and linter (pure).
+  - `src/commit.rs`: commit-message parser, format linter, and pure caller-parameterized public-repository privacy-leak detector (pure).
   - `src/gfm.rs`: `comrak` GFM AST paragraph unwrapping, code-reference linkification, and semantic body comparison (pure).
   - `src/stack.rs`: validated stack DAG, deterministic topological sort, and ancestry queries (pure).
   - `src/journal.rs`: pure JSONL parser with truncated-tail recovery, plus the `JournalFile` filesystem edge.
@@ -19,6 +19,7 @@ This repository is a Cargo workspace with two crates: `git-marshal-core` (librar
   - `src/merge/`: multi-repository merge-train planner, gate evaluator, combined throwaway-branch tester, conflict work-file emitter, resumable JSONL journal, and landing executor.
   - `src/git.rs`: read-only `gix` repository discovery and commit-range reader.
   - `src/prepare_commit_msg.rs`: thin env/transcript edge for `git-marshal prepare-commit-msg`.
+  - `src/privacy.rs`: repository visibility resolution (forge metadata, local git config, private-repo list, and XDG visibility cache) and public-privacy policy wiring.
   - `src/cli.rs`: `clap` subcommands (`render`, `sync`, `check`, `edit-body`, `rewrite`, `close`, `status`, `watch`, `activity`, `stack`, `merge`, `guard`, `auth`, `config`, `prepare-commit-msg`).
 - **`.agents/skills.yaml`:** declares the repository's skill family and extra skills reconciled into `.agents/skills/` by `direnv`.
 

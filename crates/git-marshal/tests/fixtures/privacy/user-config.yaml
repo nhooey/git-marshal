@@ -1,0 +1,6 @@
+privacy:
+  private-repositories:
+    - acme-private-ops
+    - acme/secret-infra
+  staged-public-repositories:
+    - acme/staged-public-tool

@@ -3,7 +3,8 @@
 use std::path::{Path, PathBuf};
 
 use git_marshal_core::commit::{
-    CommitLintPolicy, CommitViolation, ViolationSeverity, lint_commit_message,
+    CommitLintPolicy, CommitViolation, PrivacyLeakKind, PublicPrivacyConfig, ViolationSeverity,
+    lint_commit_message,
 };
 
 fn fixture_dir(sub: &str) -> PathBuf {
@@ -185,5 +186,127 @@ fn fixup_prefix_is_remind_at_commit_and_block_at_pre_push() -> Result<(), Box<dy
         push_violations[0].severity(&at_push),
         ViolationSeverity::Block
     );
+    Ok(())
+}
+
+#[test]
+fn golden_public_privacy_home_fixtures_report_exact_leaks_and_pass_in_private_mode()
+-> Result<(), Box<dyn std::error::Error>> {
+    let public_policy = CommitLintPolicy::skill();
+    let private_policy = CommitLintPolicy::skill().without_public_privacy();
+
+    type ExpectedLeak = (PrivacyLeakKind, &'static str, usize);
+    let cases: &[(&str, &[ExpectedLeak])] = &[
+        (
+            "public-privacy-macos-home.txt",
+            &[(PrivacyLeakKind::LocalHomePath, "/Users/alice", 3)],
+        ),
+        (
+            "public-privacy-linux-home.txt",
+            &[
+                (PrivacyLeakKind::LocalHomePath, "/home/bob", 1),
+                (PrivacyLeakKind::LocalHomePath, "/home/bob", 3),
+            ],
+        ),
+        (
+            "public-privacy-fenced-and-trailer.txt",
+            &[
+                (PrivacyLeakKind::LocalHomePath, "/Users/alice", 6),
+                (PrivacyLeakKind::LocalHomePath, "/home/bob", 10),
+            ],
+        ),
+        (
+            "public-privacy-windows-home.txt",
+            &[(PrivacyLeakKind::LocalHomePath, "C:\\Users\\alice", 3)],
+        ),
+    ];
+
+    for (name, expected_leaks) in cases {
+        let content = std::fs::read_to_string(fixture_dir("bad").join(name))?;
+        let violations = lint_commit_message(&content, &public_policy);
+        let expected: Vec<CommitViolation> = expected_leaks
+            .iter()
+            .map(|(kind, matched, line)| CommitViolation::PublicPrivacyLeak {
+                kind: *kind,
+                matched: (*matched).to_owned(),
+                line: *line,
+            })
+            .collect();
+        assert_eq!(
+            violations, expected,
+            "unexpected violations for bad fixture `{name}`"
+        );
+        assert!(
+            violations
+                .iter()
+                .all(|v| v.severity(&public_policy) == ViolationSeverity::Block)
+        );
+
+        assert_eq!(
+            lint_commit_message(&content, &private_policy),
+            Vec::new(),
+            "expected confirmed private-repo mode to exempt `{name}`"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn golden_private_repo_fixtures_block_in_public_mode_and_pass_in_private_mode()
+-> Result<(), Box<dyn std::error::Error>> {
+    let privacy = PublicPrivacyConfig::default()
+        .with_private_repositories(["acme-private-ops", "acme/secret-infra"]);
+    let public_policy = CommitLintPolicy::skill().with_public_privacy(Some(privacy));
+    let private_policy = CommitLintPolicy::skill().without_public_privacy();
+
+    for (name, content) in read_fixtures("privacy_bad")? {
+        let violations = lint_commit_message(&content, &public_policy);
+        assert_eq!(
+            violations,
+            vec![
+                CommitViolation::PublicPrivacyLeak {
+                    kind: PrivacyLeakKind::PrivateRepository,
+                    matched: "acme-private-ops".to_owned(),
+                    line: 1,
+                },
+                CommitViolation::PublicPrivacyLeak {
+                    kind: PrivacyLeakKind::PrivateRepository,
+                    matched: "acme/secret-infra".to_owned(),
+                    line: 4,
+                },
+                CommitViolation::PublicPrivacyLeak {
+                    kind: PrivacyLeakKind::PrivateRepository,
+                    matched: "acme/secret-infra".to_owned(),
+                    line: 5,
+                },
+                CommitViolation::PublicPrivacyLeak {
+                    kind: PrivacyLeakKind::PrivateRepository,
+                    matched: "acme-private-ops".to_owned(),
+                    line: 7,
+                },
+            ],
+            "unexpected private-repo violations for `{name}`"
+        );
+        for violation in &violations {
+            assert_eq!(violation.severity(&public_policy), ViolationSeverity::Block);
+            let formatted = violation.format_skill_message();
+            assert!(formatted.starts_with("commit-msg (`git-hygiene-and-workflows`): "));
+            assert!(formatted.contains("; "));
+        }
+
+        assert_eq!(
+            lint_commit_message(&content, &private_policy),
+            Vec::new(),
+            "expected confirmed private-repo mode to allow `{name}`"
+        );
+    }
+
+    for (name, content) in read_fixtures("privacy_ok")? {
+        assert_eq!(
+            lint_commit_message(&content, &public_policy),
+            Vec::new(),
+            "expected word-boundary ok fixture `{name}` to pass cleanly"
+        );
+    }
     Ok(())
 }

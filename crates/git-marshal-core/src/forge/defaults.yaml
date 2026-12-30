@@ -32,3 +32,28 @@ capabilities:
 
 stack:
   on-lock-file: null
+
+# Public-repository commit and pull-request privacy checks (`PublicPrivacyLeak`).
+privacy:
+  # Visibility mode: "auto" (detect from forge / local git config / private list /
+  # cache, failing closed to public when unknown), "public" (always enforce,
+  # useful for private repositories staged for future public release),
+  # "private" (exempt unless staged-public or reported public by forge), or "off".
+  visibility: auto
+  # Block host-specific local home paths (`/Users/<name>`, `/home/<name>`,
+  # and Windows `<drive>:\Users\<name>`) in public repositories.
+  check-home-paths: true
+  # Non-personal or generic documentation usernames allowed after `/Users/`
+  # or `/home/` (ASCII case-insensitive; overriding replaces the list whole).
+  allowed-home-names:
+    - Shared
+    - example
+    - linuxbrew
+    - user
+    - username
+  # Private repository names or `owner/name` slugs forbidden in public commit
+  # messages and pull requests (supply in user config or env; never hardcode here).
+  private-repositories: []
+  # Currently-private repositories staged for future public release whose own
+  # commits and pull requests must remain public-clean.
+  staged-public-repositories: []

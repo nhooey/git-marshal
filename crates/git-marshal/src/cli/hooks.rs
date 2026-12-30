@@ -11,7 +11,8 @@ use git_marshal_core::commit::{
 
 use crate::body::guard::{GuardMode, mode_from_preferences};
 use crate::cli::common::{
-    CliAuthOverrides, build_github_forge, load_single_commit_policy, read_preference_files,
+    CliAuthOverrides, build_github_forge, load_privacy_config, load_single_commit_policy,
+    read_preference_files,
 };
 use crate::git::LocalRepo;
 use crate::guard::branch_name::GitBranchListReader;
@@ -31,6 +32,9 @@ use crate::guard::push_mode::{
 use crate::guard::restore::GitStatusChecker;
 use crate::prepare_commit_msg::{
     detect_session_attributions_from_env, prepare_commit_msg_file_with_replace,
+};
+use crate::privacy::{
+    parse_visibility_setting, resolve_forge_public_privacy, resolve_offline_public_privacy,
 };
 use crate::sync::policy::preference_choice;
 
@@ -152,6 +156,13 @@ pub(crate) fn run_post_tool_use(auth_overrides: &CliAuthOverrides) -> i32 {
         return 0;
     };
 
+    let local_git_visibility = local
+        .local_visibility_override()
+        .and_then(|raw| parse_visibility_setting(&raw));
+    let privacy_config = load_privacy_config(&repo_dir, auth_overrides).unwrap_or_default();
+    let public_privacy =
+        resolve_forge_public_privacy(&forge, &repo, &privacy_config, local_git_visibility);
+
     let ctx = PostToolUseRepoContext {
         repo,
         branch,
@@ -160,6 +171,7 @@ pub(crate) fn run_post_tool_use(auth_overrides: &CliAuthOverrides) -> i32 {
         commits,
         push_mode: push_ctx.push_mode,
         single_commit_policy,
+        public_privacy,
     };
     let mut reminders = FileReminderStore::from_env();
 
@@ -335,7 +347,12 @@ fn resolve_conventional_commits(override_flag: bool, project_dir: &Path) -> bool
     conventional_commits_from_preferences(&texts)
 }
 
-pub(crate) fn run_commit_msg(msg_file: &Path, conventional_override: bool, strict: bool) -> i32 {
+pub(crate) fn run_commit_msg(
+    msg_file: &Path,
+    conventional_override: bool,
+    strict: bool,
+    auth_overrides: &CliAuthOverrides,
+) -> i32 {
     let raw = match std::fs::read_to_string(msg_file) {
         Ok(content) => content,
         Err(err) => {
@@ -345,16 +362,33 @@ pub(crate) fn run_commit_msg(msg_file: &Path, conventional_override: bool, stric
     };
 
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let project_dir = LocalRepo::discover(&cwd)
-        .ok()
-        .and_then(|local| local.workdir().map(Path::to_path_buf))
+    let local = LocalRepo::discover(&cwd).ok();
+    let project_dir = local
+        .as_ref()
+        .and_then(|repo| repo.workdir().map(Path::to_path_buf))
         .unwrap_or(cwd);
+    let repo_id = local.as_ref().and_then(|repo| repo.origin_repo_id().ok());
+    let local_git_visibility = local
+        .as_ref()
+        .and_then(LocalRepo::local_visibility_override)
+        .and_then(|raw_vis| parse_visibility_setting(&raw_vis));
+
+    let privacy_config = match load_privacy_config(&project_dir, auth_overrides) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            eprintln!("{err}");
+            return 2;
+        }
+    };
+    let public_privacy =
+        resolve_offline_public_privacy(&privacy_config, repo_id.as_ref(), local_git_visibility);
 
     let conventional = resolve_conventional_commits(conventional_override, &project_dir);
     let policy = CommitLintPolicy::skill()
         .with_conventional_commits(conventional)
         .with_reminders(true)
-        .with_fixup_severity(ViolationSeverity::Remind);
+        .with_fixup_severity(ViolationSeverity::Remind)
+        .with_public_privacy(public_privacy);
 
     let cleaned = strip_git_commit_comments(&raw);
     let violations = lint_commit_message(&cleaned, &policy);
@@ -375,6 +409,7 @@ pub(crate) fn run_check_commits(
     conventional_override: bool,
     strict: bool,
     allow_fixup: bool,
+    auth_overrides: &CliAuthOverrides,
 ) -> i32 {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let local = match LocalRepo::discover(&cwd) {
@@ -425,6 +460,20 @@ pub(crate) fn run_check_commits(
         }
     };
 
+    let repo_id = local.origin_repo_id().ok();
+    let local_git_visibility = local
+        .local_visibility_override()
+        .and_then(|raw_vis| parse_visibility_setting(&raw_vis));
+    let privacy_config = match load_privacy_config(&project_dir, auth_overrides) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            eprintln!("{err}");
+            return 2;
+        }
+    };
+    let public_privacy =
+        resolve_offline_public_privacy(&privacy_config, repo_id.as_ref(), local_git_visibility);
+
     let conventional = resolve_conventional_commits(conventional_override, &project_dir);
     let fixup_severity = if allow_fixup {
         ViolationSeverity::Remind
@@ -434,7 +483,8 @@ pub(crate) fn run_check_commits(
     let policy = CommitLintPolicy::skill()
         .with_conventional_commits(conventional)
         .with_reminders(true)
-        .with_fixup_severity(fixup_severity);
+        .with_fixup_severity(fixup_severity)
+        .with_public_privacy(public_privacy);
 
     let mut blocked = false;
     for (sha, raw_message) in &commits {

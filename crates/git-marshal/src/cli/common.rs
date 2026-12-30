@@ -6,13 +6,14 @@ use std::path::{Path, PathBuf};
 use clap::{Args, Parser, ValueEnum};
 use git_marshal_core::forge::RepoId;
 use git_marshal_core::forge::auth::{
-    AuthRequest, AuthRuntime, EnvDelta, ProcessEffects, Reason, Scope, collect_auth_env,
-    load_config_xdg,
+    AuthRequest, AuthRuntime, EnvDelta, PrivacyConfig, PrivacyVisibility, ProcessEffects, Reason,
+    Scope, collect_auth_env, load_config_xdg,
 };
 use git_marshal_core::forge::github::GitHubForge;
 use git_marshal_core::stack::PrNumber;
 
 use crate::git::LocalRepo;
+use crate::privacy::parse_visibility_setting;
 use crate::sync::policy::{
     RangeCommit, SingleCommitPolicy, TrailerPolicy, single_commit_policy_from_preferences,
 };
@@ -157,6 +158,7 @@ pub(crate) struct GitContext {
     pub(crate) base_ref: String,
     pub(crate) explicit_pr: Option<PrNumber>,
     pub(crate) commits: Vec<RangeCommit>,
+    pub(crate) local_git_visibility: Option<PrivacyVisibility>,
 }
 
 pub(crate) fn load_git_context(args: &CommonSyncArgs) -> Result<GitContext, String> {
@@ -197,6 +199,9 @@ pub(crate) fn load_git_context(args: &CommonSyncArgs) -> Result<GitContext, Stri
     let commits = local
         .read_commit_range(&range_base, &range_head)
         .map_err(|err| err.to_string())?;
+    let local_git_visibility = local
+        .local_visibility_override()
+        .and_then(|raw| parse_visibility_setting(&raw));
 
     Ok(GitContext {
         cwd,
@@ -205,7 +210,21 @@ pub(crate) fn load_git_context(args: &CommonSyncArgs) -> Result<GitContext, Stri
         base_ref,
         explicit_pr,
         commits,
+        local_git_visibility,
     })
+}
+
+pub(crate) fn load_privacy_config(
+    project_dir: &Path,
+    auth_overrides: &CliAuthOverrides,
+) -> Result<PrivacyConfig, String> {
+    let repo_root = LocalRepo::discover(project_dir)
+        .ok()
+        .and_then(|local| local.workdir().map(Path::to_path_buf))
+        .unwrap_or_else(|| project_dir.to_path_buf());
+    load_config_xdg(None, Some(&repo_root), &auth_overrides.cli_sets)
+        .map(|loaded| loaded.value.privacy)
+        .map_err(|err| err.to_string())
 }
 
 pub(crate) fn build_render_options(args: &CommonSyncArgs) -> RenderOptions {
@@ -227,6 +246,7 @@ pub(crate) fn build_render_options(args: &CommonSyncArgs) -> RenderOptions {
         attribution,
         verbatim: args.verbatim,
         allow_merge_commits: args.allow_merge_commits,
+        public_privacy: None,
     }
 }
 

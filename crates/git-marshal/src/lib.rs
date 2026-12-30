@@ -12,6 +12,7 @@ pub mod git;
 pub mod guard;
 pub mod merge;
 pub mod prepare_commit_msg;
+pub mod privacy;
 pub mod resource_gate;
 pub mod rewrite;
 pub mod stack;

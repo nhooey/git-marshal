@@ -8,6 +8,7 @@
 
 use std::path::{Path, PathBuf};
 
+use git_marshal_core::commit::PublicPrivacyConfig;
 use git_marshal_core::forge::{Forge, RepoId};
 use serde::Serialize;
 
@@ -53,6 +54,7 @@ pub struct PostToolUseRepoContext {
     pub commits: Vec<RangeCommit>,
     pub push_mode: PushMode,
     pub single_commit_policy: SingleCommitPolicy,
+    pub public_privacy: Option<PublicPrivacyConfig>,
 }
 
 /// Effect boundary for deduplicating once-per-session PR watcher reminders.
@@ -249,7 +251,10 @@ pub fn evaluate_post_tool_use<F: Forge, R: ReminderStore>(
         None
     };
 
-    let render_opts = RenderOptions::default();
+    let render_opts = RenderOptions {
+        public_privacy: ctx.public_privacy.clone(),
+        ..RenderOptions::default()
+    };
     let system_message = if input.is_push && input.outcome == ToolOutcome::Ok {
         let request = SyncRequest {
             repo: &ctx.repo,

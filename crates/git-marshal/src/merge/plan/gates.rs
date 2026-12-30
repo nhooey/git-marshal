@@ -3,7 +3,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use git_marshal_core::commit::{CommitLintPolicy, CommitViolation, lint_commit_message};
+use git_marshal_core::commit::{
+    CommitLintPolicy, CommitViolation, PrivacyLeakKind, PublicPrivacyConfig, lint_commit_message,
+    lint_public_privacy,
+};
+use git_marshal_core::forge::RepoVisibility;
 
 use crate::merge::journal::TrainJournalState;
 use crate::merge::plan::graph::ResolvedGraph;
@@ -43,10 +47,33 @@ pub fn check_closed_refusal(
 }
 
 /// Evaluates all gates for `facts` over `graph` without test results (`plan`
-/// stage), producing a deterministic [`MergePlan`].
+/// stage), producing a deterministic [`MergePlan`] with default fail-closed
+/// public-privacy enforcement (exempting repositories confirmed private in
+/// `facts.repositories`).
 #[must_use]
 pub fn evaluate_plan(facts: &FactsDocument, graph: &ResolvedGraph) -> MergePlan {
-    evaluate_with_optional_results(facts, graph, None)
+    evaluate_plan_with_privacy(facts, graph, |_, repo_facts| {
+        if repo_facts.and_then(RepoFacts::resolved_visibility) == Some(RepoVisibility::Private) {
+            None
+        } else {
+            Some(PublicPrivacyConfig::default())
+        }
+    })
+}
+
+/// Evaluates all gates for `facts` over `graph` without test results (`plan`
+/// stage), resolving per-repository public-privacy policy via
+/// `resolve_privacy`.
+#[must_use]
+pub fn evaluate_plan_with_privacy<F>(
+    facts: &FactsDocument,
+    graph: &ResolvedGraph,
+    resolve_privacy: F,
+) -> MergePlan
+where
+    F: Fn(&str, Option<&RepoFacts>) -> Option<PublicPrivacyConfig>,
+{
+    evaluate_with_optional_results(facts, graph, None, &resolve_privacy)
 }
 
 /// Applies stage-4 [`TestResults`] to an existing [`MergePlan`] (`decide`
@@ -97,11 +124,15 @@ pub fn evaluate_decision(plan: &MergePlan, results: &TestResults) -> MergePlan {
     }
 }
 
-fn evaluate_with_optional_results(
+fn evaluate_with_optional_results<F>(
     facts: &FactsDocument,
     graph: &ResolvedGraph,
     results: Option<&BTreeMap<&str, &RepoTestResult>>,
-) -> MergePlan {
+    resolve_privacy: &F,
+) -> MergePlan
+where
+    F: Fn(&str, Option<&RepoFacts>) -> Option<PublicPrivacyConfig>,
+{
     let repos_by_name: BTreeMap<&str, &RepoFacts> = facts
         .repositories
         .iter()
@@ -115,6 +146,7 @@ fn evaluate_with_optional_results(
         .map(|pr| {
             let pr_ref = pr.pr_ref();
             let repo_facts = repos_by_name.get(pr.repository.as_str()).copied();
+            let public_privacy = resolve_privacy(&pr.repository, repo_facts);
             let planned = PlannedPr {
                 pull_request: pr_ref.clone(),
                 repository: pr.repository.clone(),
@@ -126,7 +158,7 @@ fn evaluate_with_optional_results(
                 base_branch: pr.base_branch.clone(),
                 stack: pr.stack,
                 unit: graph.pr_to_unit.get(&pr_ref).cloned(),
-                gates: initial_gates(pr, repo_facts),
+                gates: initial_gates(pr, repo_facts, public_privacy),
                 outcome: if pr.state == PrState::Merged {
                     PrOutcome::AlreadyMerged
                 } else {
@@ -219,7 +251,11 @@ fn order_planned_prs(
         .collect()
 }
 
-fn initial_gates(pr: &PrFacts, repo_facts: Option<&RepoFacts>) -> Vec<GateRow> {
+fn initial_gates(
+    pr: &PrFacts,
+    repo_facts: Option<&RepoFacts>,
+    public_privacy: Option<PublicPrivacyConfig>,
+) -> Vec<GateRow> {
     let open_gate = match pr.state {
         PrState::Open if pr.draft => gate_row(
             GateName::Open,
@@ -262,7 +298,7 @@ fn initial_gates(pr: &PrFacts, repo_facts: Option<&RepoFacts>) -> Vec<GateRow> {
         ),
     };
 
-    let message_gate = evaluate_message_format_gate(pr);
+    let message_gate = evaluate_message_format_gate(pr, public_privacy);
     let deps_gate = gate_row(GateName::Dependencies, GateResult::Pass, None);
 
     let combined_gate = match repo_facts {
@@ -288,7 +324,10 @@ fn initial_gates(pr: &PrFacts, repo_facts: Option<&RepoFacts>) -> Vec<GateRow> {
     ]
 }
 
-fn evaluate_message_format_gate(pr: &PrFacts) -> GateRow {
+fn evaluate_message_format_gate(
+    pr: &PrFacts,
+    public_privacy: Option<PublicPrivacyConfig>,
+) -> GateRow {
     if pr.commits.is_empty() {
         return gate_row(
             GateName::MessageFormat,
@@ -297,7 +336,7 @@ fn evaluate_message_format_gate(pr: &PrFacts) -> GateRow {
         );
     }
 
-    let policy = CommitLintPolicy::skill();
+    let policy = CommitLintPolicy::skill().with_public_privacy(public_privacy.clone());
     let title_len = pr.title.chars().count();
     let title_offence = (title_len > policy.max_subject_chars).then(|| MessageOffence {
         problem: "title-too-long".to_owned(),
@@ -308,13 +347,27 @@ fn evaluate_message_format_gate(pr: &PrFacts) -> GateRow {
         ),
     });
 
+    let title_privacy_offences: Vec<MessageOffence> = public_privacy
+        .as_ref()
+        .map(|cfg| {
+            lint_public_privacy(&pr.title, cfg)
+                .into_iter()
+                .map(|violation| violation_to_offence_optional(None, violation))
+                .collect()
+        })
+        .unwrap_or_default();
+
     let commit_offences = pr.commits.iter().flat_map(|commit| {
         lint_commit_message(&commit.message, &policy)
             .into_iter()
             .map(|violation| violation_to_offence(&commit.commit, violation))
     });
 
-    let offences: Vec<MessageOffence> = title_offence.into_iter().chain(commit_offences).collect();
+    let offences: Vec<MessageOffence> = title_offence
+        .into_iter()
+        .chain(title_privacy_offences)
+        .chain(commit_offences)
+        .collect();
 
     if offences.is_empty() {
         gate_row(GateName::MessageFormat, GateResult::Pass, None)
@@ -335,6 +388,13 @@ fn evaluate_message_format_gate(pr: &PrFacts) -> GateRow {
 }
 
 fn violation_to_offence(commit_sha: &str, violation: CommitViolation) -> MessageOffence {
+    violation_to_offence_optional(Some(commit_sha), violation)
+}
+
+fn violation_to_offence_optional(
+    commit_sha: Option<&str>,
+    violation: CommitViolation,
+) -> MessageOffence {
     let (problem, detail) = match violation {
         CommitViolation::EmptySubject => ("empty-subject", "commit subject is empty".to_owned()),
         CommitViolation::SubjectTooLong { actual, max } => (
@@ -380,11 +440,27 @@ fn violation_to_offence(commit_sha: &str, violation: CommitViolation) -> Message
             "duplicate-multi-commit",
             "duplicate Multi-commit trailer".to_owned(),
         ),
+        CommitViolation::PublicPrivacyLeak {
+            kind: PrivacyLeakKind::LocalHomePath,
+            matched,
+            line,
+        } => (
+            "public-privacy-leak",
+            format!("line {line} leaks local home path `{matched}` in a public repository"),
+        ),
+        CommitViolation::PublicPrivacyLeak {
+            kind: PrivacyLeakKind::PrivateRepository,
+            matched,
+            line,
+        } => (
+            "public-privacy-leak",
+            format!("line {line} names private repository `{matched}` in a public repository"),
+        ),
     };
 
     MessageOffence {
         problem: problem.to_owned(),
-        commit: Some(commit_sha.to_owned()),
+        commit: commit_sha.map(str::to_owned),
         detail,
     }
 }
