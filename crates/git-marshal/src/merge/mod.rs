@@ -4,4 +4,5 @@
 pub mod executor;
 pub mod journal;
 pub mod plan;
+pub mod progress_sidecar;
 pub mod test_runner;

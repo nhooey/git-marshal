@@ -858,6 +858,7 @@ dependencies = [
  "clap",
  "cli-auth-traits",
  "comrak",
+ "etcetera",
  "git-marshal-core",
  "gix",
  "jiff",

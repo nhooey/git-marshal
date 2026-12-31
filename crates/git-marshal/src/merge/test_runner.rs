@@ -13,6 +13,31 @@ use crate::merge::plan::model::{
     RepoTestStatus, TestResults, TestedHead, Unit, UnitFailure,
 };
 
+/// Step name emitted while preparing the throwaway branch and merging candidate units.
+pub const STEP_MERGE_CANDIDATES: &str = "merge-candidates";
+
+/// Step name emitted while running the combined repository test command.
+pub const STEP_TEST: &str = "test";
+
+/// Step name emitted while bisecting a failing combined test result.
+pub const STEP_BISECT: &str = "bisect";
+
+/// Step name emitted once a repository finishes combined testing.
+pub const STEP_COMPLETE: &str = "complete";
+
+/// Progress update emitted during multi-repository combined testing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TestProgress<'a> {
+    /// Active repository slug (`owner/repo`).
+    pub repo: &'a str,
+    /// Active step name (`"merge-candidates"`, `"test"`, `"bisect"`, or `"complete"`).
+    pub step: &'a str,
+    /// Number of testable repositories completed so far.
+    pub completed: usize,
+    /// Total number of testable repositories in the run.
+    pub total: usize,
+}
+
 /// Configuration for running combined repository tests.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TestRunnerConfig {
@@ -223,11 +248,34 @@ pub fn run_repository_combined_test<W: RepoTestWorkspace>(
     config: &TestRunnerConfig,
     workspace: &mut W,
 ) -> Result<RepoTestResult, TestRunnerError> {
+    run_repository_combined_test_with_progress(repo, plan, excluded_prs, config, workspace, |_| {})
+}
+
+/// Runs combined testing for a single repository over `workspace`, invoking
+/// `on_step` before each phase (`"merge-candidates"`, `"test"`, and `"bisect"`
+/// when initial combined tests fail and bisection runs).
+///
+/// # Errors
+///
+/// Returns [`TestRunnerError`] on git or test-spawn failure.
+pub fn run_repository_combined_test_with_progress<W, P>(
+    repo: &PlannedRepo,
+    plan: &MergePlan,
+    excluded_prs: &BTreeSet<PrRef>,
+    config: &TestRunnerConfig,
+    workspace: &mut W,
+    mut on_step: P,
+) -> Result<RepoTestResult, TestRunnerError>
+where
+    W: RepoTestWorkspace,
+    P: FnMut(&str),
+{
     let base_ref = repo
         .default_branch
         .as_deref()
         .map_or_else(|| "origin/master".to_owned(), |b| format!("origin/{b}"));
 
+    on_step(STEP_MERGE_CANDIDATES);
     let default_tip = workspace.reset_throwaway(&base_ref)?;
     let units_by_id: BTreeMap<&PrRef, &Unit> = plan.units.iter().map(|u| (&u.unit, u)).collect();
     let prs_by_ref: BTreeMap<&PrRef, &PlannedPr> = plan
@@ -259,6 +307,7 @@ pub fn run_repository_combined_test<W: RepoTestWorkspace>(
         });
     }
 
+    on_step(STEP_TEST);
     let initial_passed =
         workspace.run_test_command(&config.test_command, config.caller_path.as_deref())?;
 
@@ -266,6 +315,9 @@ pub fn run_repository_combined_test<W: RepoTestWorkspace>(
         (RepoTestStatus::Passed, Vec::new())
     } else {
         let remaining_budget = config.max_tests.saturating_sub(1);
+        if combined_units.len() > 1 && remaining_budget > 0 {
+            on_step(STEP_BISECT);
+        }
         let bisect = bisect_failing_units(&combined_units, remaining_budget, &mut |subset| {
             let _ = workspace.reset_throwaway(&base_ref)?;
             let subset_prs: Vec<&PlannedPr> = subset
@@ -437,28 +489,73 @@ fn merge_unit_prs<W: RepoTestWorkspace>(
 pub fn run_plan_combined_tests<F, W>(
     plan: &MergePlan,
     config: &TestRunnerConfig,
-    mut open_workspace: F,
+    open_workspace: F,
 ) -> Result<TestResults, TestRunnerError>
 where
     F: FnMut(&PlannedRepo) -> Result<W, TestRunnerError>,
     W: RepoTestWorkspace,
 {
-    let (repo_results, _) = plan.repositories.iter().try_fold(
-        (Vec::new(), BTreeSet::<PrRef>::new()),
-        |(results, excluded), repo| {
+    run_plan_combined_tests_with_progress(plan, config, open_workspace, |_| {})
+}
+
+/// Runs combined testing across every repository in `plan` in topological order,
+/// propagating conflicted or failed units as exclusions to downstream
+/// dependent pull requests and emitting [`TestProgress`] updates via
+/// `on_progress`.
+///
+/// # Errors
+///
+/// Returns [`TestRunnerError`] if workspace creation, git merge, or test
+/// execution fails.
+pub fn run_plan_combined_tests_with_progress<F, W, P>(
+    plan: &MergePlan,
+    config: &TestRunnerConfig,
+    mut open_workspace: F,
+    mut on_progress: P,
+) -> Result<TestResults, TestRunnerError>
+where
+    F: FnMut(&PlannedRepo) -> Result<W, TestRunnerError>,
+    W: RepoTestWorkspace,
+    P: FnMut(&TestProgress<'_>),
+{
+    let total = plan
+        .repositories
+        .iter()
+        .filter(|repo| repo.checkout.is_some())
+        .count();
+
+    let (repo_results, _, _) = plan.repositories.iter().try_fold(
+        (Vec::new(), BTreeSet::<PrRef>::new(), 0usize),
+        |(results, excluded, completed), repo| {
             if repo.checkout.is_none() {
-                return Ok((results, excluded));
+                return Ok((results, excluded, completed));
             }
 
             let expanded_excluded = expand_excluded_dependents(plan, &excluded);
             let mut workspace = open_workspace(repo)?;
-            let repo_res = run_repository_combined_test(
+            let repo_res = run_repository_combined_test_with_progress(
                 repo,
                 plan,
                 &expanded_excluded,
                 config,
                 &mut workspace,
+                |step| {
+                    on_progress(&TestProgress {
+                        repo: &repo.repository,
+                        step,
+                        completed,
+                        total,
+                    });
+                },
             )?;
+
+            let next_completed = completed + 1;
+            on_progress(&TestProgress {
+                repo: &repo.repository,
+                step: STEP_COMPLETE,
+                completed: next_completed,
+                total,
+            });
 
             let failed_unit_ids: BTreeSet<&PrRef> =
                 if repo_res.test == RepoTestStatus::Failed && repo_res.test_failed.is_empty() {
@@ -493,7 +590,7 @@ where
                 .into_iter()
                 .chain(std::iter::once(repo_res))
                 .collect();
-            Ok((next_results, next_excluded))
+            Ok((next_results, next_excluded, next_completed))
         },
     )?;
 
@@ -1206,6 +1303,138 @@ mod tests {
             .filter(|line| line.starts_with("worktree "))
             .count();
         assert_eq!(count, 1, "expected only main worktree after drop");
+        Ok(())
+    }
+
+    #[test]
+    fn emits_progress_sequence_across_bisecting_and_passing_repos()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let pr_a1 = PrRef::parse("owner/repo-a#1")?;
+        let pr_a2 = PrRef::parse("owner/repo-a#2")?;
+        let pr_b1 = PrRef::parse("owner/repo-b#1")?;
+
+        let plan = MergePlan {
+            owner: "owner".to_owned(),
+            repositories: vec![
+                PlannedRepo {
+                    repository: "owner/repo-a".to_owned(),
+                    default_branch: Some("master".to_owned()),
+                    default_tip: Some("base-a".to_owned()),
+                    checkout: Some("/tmp/repo-a".to_owned()),
+                    checkout_error: None,
+                    units: vec![pr_a1.clone(), pr_a2.clone()],
+                },
+                PlannedRepo {
+                    repository: "owner/repo-missing".to_owned(),
+                    default_branch: Some("master".to_owned()),
+                    default_tip: None,
+                    checkout: None,
+                    checkout_error: Some("not cloned".to_owned()),
+                    units: Vec::new(),
+                },
+                PlannedRepo {
+                    repository: "owner/repo-b".to_owned(),
+                    default_branch: Some("master".to_owned()),
+                    default_tip: Some("base-b".to_owned()),
+                    checkout: Some("/tmp/repo-b".to_owned()),
+                    checkout_error: None,
+                    units: vec![pr_b1.clone()],
+                },
+            ],
+            units: vec![
+                Unit {
+                    unit: pr_a1.clone(),
+                    kind: UnitKind::Single,
+                    repository: "owner/repo-a".to_owned(),
+                    stack_id: None,
+                    pull_requests: vec![pr_a1.clone()],
+                    cut_at: None,
+                    below_cut: vec![pr_a1.clone()],
+                },
+                Unit {
+                    unit: pr_a2.clone(),
+                    kind: UnitKind::Single,
+                    repository: "owner/repo-a".to_owned(),
+                    stack_id: None,
+                    pull_requests: vec![pr_a2.clone()],
+                    cut_at: None,
+                    below_cut: vec![pr_a2.clone()],
+                },
+                Unit {
+                    unit: pr_b1.clone(),
+                    kind: UnitKind::Single,
+                    repository: "owner/repo-b".to_owned(),
+                    stack_id: None,
+                    pull_requests: vec![pr_b1.clone()],
+                    cut_at: None,
+                    below_cut: vec![pr_b1.clone()],
+                },
+            ],
+            edges: Vec::new(),
+            pull_requests: vec![
+                planned_pr("owner/repo-a", 1, "sha-a1", &pr_a1, PrOutcome::Ready),
+                planned_pr("owner/repo-a", 2, "sha-a2", &pr_a2, PrOutcome::Ready),
+                planned_pr("owner/repo-b", 1, "sha-b1", &pr_b1, PrOutcome::Ready),
+            ],
+            unlisted_pull_requests: Vec::new(),
+        };
+
+        let config = TestRunnerConfig {
+            test_command: "true".to_owned(),
+            max_tests: 4,
+            caller_path: None,
+        };
+
+        let mut events: Vec<(String, String, usize, usize)> = Vec::new();
+        let results = run_plan_combined_tests_with_progress(
+            &plan,
+            &config,
+            |repo| {
+                let mut ws = FakeWorkspace::new("base");
+                if repo.repository == "owner/repo-a" {
+                    ws.failing_commit_sets
+                        .push(["sha-a2".to_owned()].into_iter().collect());
+                }
+                Ok(ws)
+            },
+            |progress| {
+                events.push((
+                    progress.repo.to_owned(),
+                    progress.step.to_owned(),
+                    progress.completed,
+                    progress.total,
+                ));
+            },
+        )?;
+
+        assert_eq!(results.repositories.len(), 2);
+        assert_eq!(results.repositories[0].test, RepoTestStatus::Failed);
+        assert_eq!(results.repositories[0].test_failed.len(), 1);
+        assert_eq!(results.repositories[0].test_failed[0].unit, pr_a2);
+        assert_eq!(results.repositories[1].test, RepoTestStatus::Passed);
+
+        assert_eq!(
+            events,
+            vec![
+                (
+                    "owner/repo-a".to_owned(),
+                    STEP_MERGE_CANDIDATES.to_owned(),
+                    0,
+                    2,
+                ),
+                ("owner/repo-a".to_owned(), STEP_TEST.to_owned(), 0, 2),
+                ("owner/repo-a".to_owned(), STEP_BISECT.to_owned(), 0, 2),
+                ("owner/repo-a".to_owned(), STEP_COMPLETE.to_owned(), 1, 2),
+                (
+                    "owner/repo-b".to_owned(),
+                    STEP_MERGE_CANDIDATES.to_owned(),
+                    1,
+                    2,
+                ),
+                ("owner/repo-b".to_owned(), STEP_TEST.to_owned(), 1, 2),
+                ("owner/repo-b".to_owned(), STEP_COMPLETE.to_owned(), 2, 2),
+            ]
+        );
         Ok(())
     }
 }

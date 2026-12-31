@@ -12,8 +12,9 @@ use crate::merge::journal::TrainJournal;
 use crate::merge::plan::conflicts::build_conflict_work_file;
 use crate::merge::plan::model::{FactsDocument, MergePlan, RepoFacts, TestResults};
 use crate::merge::plan::{build_plan_with_privacy, decide_merges};
+use crate::merge::progress_sidecar::{ProgressSidecar, default_agent_runs_dir};
 use crate::merge::test_runner::{
-    GitWorktreeWorkspace, TestRunnerConfig, TestRunnerError, run_plan_combined_tests,
+    GitWorktreeWorkspace, TestRunnerConfig, TestRunnerError, run_plan_combined_tests_with_progress,
 };
 use crate::privacy::{
     read_local_home_prefix_from_env, read_private_repos_from_env, resolve_merge_repo_public_privacy,
@@ -310,14 +311,37 @@ fn run_merge_test(
         caller_path: std::env::var("PATH").ok(),
     };
     let temp_root = std::env::temp_dir();
+    let run_id = format!("merge-test-{}", std::process::id());
+    let mut sidecar = default_agent_runs_dir()
+        .ok()
+        .map(|dir| ProgressSidecar::new(dir, run_id));
 
-    match run_plan_combined_tests(&plan, &config, |repo| {
-        let checkout = repo
-            .checkout
-            .as_deref()
-            .ok_or_else(|| TestRunnerError::MissingCheckout(repo.repository.clone()))?;
-        GitWorktreeWorkspace::new(checkout, &temp_root, &repo.repository)
-    }) {
+    let results = run_plan_combined_tests_with_progress(
+        &plan,
+        &config,
+        |repo| {
+            let checkout = repo
+                .checkout
+                .as_deref()
+                .ok_or_else(|| TestRunnerError::MissingCheckout(repo.repository.clone()))?;
+            GitWorktreeWorkspace::new(checkout, &temp_root, &repo.repository)
+        },
+        |progress| {
+            if let Some(sc) = sidecar.as_mut() {
+                // Best-effort: an unwritable state directory must never abort `merge test`.
+                let _ = sc.update(
+                    progress.repo,
+                    progress.step,
+                    progress.completed,
+                    progress.total,
+                    None,
+                );
+            }
+        },
+    );
+    drop(sidecar);
+
+    match results {
         Ok(results) => print_json(&results),
         Err(err) => {
             eprintln!("{err}");
