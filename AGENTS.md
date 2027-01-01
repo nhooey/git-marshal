@@ -7,7 +7,7 @@ This repository is a Cargo workspace with two crates: `git-marshal-core` (librar
 
 - **`crates/git-marshal-core`:** pure functional core over immutable values plus thin I/O edges.
   - `src/attribution.rs`: `Assisted-by:` trailer parsing, model tier/version ranking, transcript JSONL extraction, commit-message trailer merging, and PR footer formatting (pure).
-  - `src/commit.rs`: commit-message parser, format linter, and pure caller-parameterized public-repository privacy-leak detector (pure).
+  - `src/commit/`: commit-message parser, format linter, and pure caller-parameterized public-repository privacy-leak detector (pure).
   - `src/gfm.rs`: `comrak` GFM AST paragraph unwrapping, code-reference linkification, and semantic body comparison (pure).
   - `src/stack.rs`: validated stack DAG, deterministic topological sort, and ancestry queries (pure).
   - `src/journal.rs`: pure JSONL parser with truncated-tail recovery, plus the `JournalFile` filesystem edge.
