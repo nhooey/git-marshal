@@ -4,6 +4,7 @@
 use git_marshal_core::shell_words::{DEFAULT_MAX_DEPTH, parse_commands};
 use serde::Serialize;
 
+use crate::body::harness_spec::{AskBehavior, EnvelopeStyle, spec_for_harness};
 use crate::sync::policy::preference_choice;
 
 const WRAPPER_PREFIXES: &[&str] = &[
@@ -36,19 +37,25 @@ pub fn mode_from_preferences(texts: &[String]) -> GuardMode {
     }
 }
 
-/// Harness vocabulary detected from a PreToolUse hook JSON payload.
+/// Harness vocabulary detected from a PreToolUse / PostToolUse hook JSON payload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HookHarness {
-    /// Claude Code (`Bash` / `tool_input.command`); supports `ask`.
+    /// Claude Code (`Bash` / `PowerShell` with `tool_input.command`).
     ClaudeCode,
-    /// Antigravity (`run_command` / `tool_input.CommandLine`); falls back from
-    /// `ask` to `remind` (`additionalContext`).
+    /// Antigravity CLI (`toolCall.name == "run_command"` / `toolCall.args.CommandLine`
+    /// or portable `tool_name == "run_command"` / `tool_input.CommandLine`);
+    /// emits `antigravity_protojson` (`{"decision": "deny"|"ask"|"allow", "reason": "..."}`).
     Antigravity,
+    /// OpenAI Codex CLI (`Bash` with `tool_input.command` and `turn_id`);
+    /// `ask` falls back to `deny` per `agent-harness-specs`.
+    Codex,
+    /// Grok Build (`run_terminal_command` or `Bash` with `workspaceRoot` / `sessionId`).
+    GrokBuild,
 }
 
 /// Parsed command line, optional working directory, and harness vocabulary
-/// extracted from a Claude Code (`Bash` / `tool_input.command`) or Antigravity
-/// (`run_command` / `tool_input.CommandLine`) PreToolUse JSON payload.
+/// extracted from a Claude Code, Antigravity CLI, Codex, or Grok Build
+/// PreToolUse / PostToolUse JSON payload.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HookCommandInput {
     pub command_line: String,
@@ -56,25 +63,84 @@ pub struct HookCommandInput {
     pub harness: HookHarness,
 }
 
-/// Extracts the shell command line from a Claude Code (`Bash`,
-/// `tool_input.command`) or Antigravity (`run_command`,
-/// `tool_input.CommandLine`) PreToolUse JSON payload.
+/// Extracts the working directory from a hook JSON payload across all
+/// `agent-harness-specs` harness shapes (`cwd`, `working_directory`,
+/// `workspaceRoot`, `workspacePaths[0]`, `tool_input.Cwd`, `toolCall.args.Cwd`).
+#[must_use]
+pub fn extract_hook_cwd(payload_json: &str) -> Option<String> {
+    let parsed: serde_json::Value = serde_json::from_str(payload_json).ok()?;
+    extract_cwd_from_value(&parsed)
+}
+
+fn extract_cwd_from_value(parsed: &serde_json::Value) -> Option<String> {
+    parsed
+        .get("cwd")
+        .or_else(|| parsed.get("working_directory"))
+        .or_else(|| parsed.get("workspaceRoot"))
+        .or_else(|| {
+            parsed
+                .get("workspacePaths")
+                .and_then(serde_json::Value::as_array)
+                .and_then(|paths| paths.first())
+        })
+        .or_else(|| parsed.get("tool_input").and_then(|input| input.get("Cwd")))
+        .or_else(|| {
+            parsed
+                .get("toolCall")
+                .and_then(|call| call.get("args"))
+                .and_then(|args| args.get("Cwd"))
+        })
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+}
+
+/// Extracts the shell command line from a Claude Code (`Bash`/`PowerShell`,
+/// `tool_input.command`), Antigravity CLI (native protojson `toolCall.name == "run_command"`
+/// / `toolCall.args.CommandLine` or portable `tool_name == "run_command"` /
+/// `tool_input.CommandLine`), Codex (`Bash` + `turn_id`), or Grok Build
+/// (`run_terminal_command` / `Bash` + `workspaceRoot`/`sessionId`) PreToolUse
+/// or PostToolUse JSON payload.
 ///
-/// Returns `None` for non-shell tools (when `tool_name` is present and neither
-/// `Bash` nor `run_command`) or malformed JSON.
+/// Returns `None` for non-shell tools or malformed JSON.
 #[must_use]
 pub fn extract_hook_command(payload_json: &str) -> Option<HookCommandInput> {
     let parsed: serde_json::Value = serde_json::from_str(payload_json).ok()?;
+    let cwd = extract_cwd_from_value(&parsed);
+
+    // Native Antigravity CLI protojson (`toolCall.name` + `toolCall.args.CommandLine`).
+    if let Some(tool_call) = parsed.get("toolCall") {
+        let tool_name = tool_call.get("name").and_then(serde_json::Value::as_str);
+        if let Some(name) = tool_name
+            && name != "run_command"
+        {
+            return None;
+        }
+        let command_line = tool_call
+            .get("args")
+            .and_then(|args| args.get("CommandLine"))
+            .and_then(serde_json::Value::as_str)?
+            .to_owned();
+        return Some(HookCommandInput {
+            command_line,
+            cwd,
+            harness: HookHarness::Antigravity,
+        });
+    }
+
     let tool_name = parsed.get("tool_name").and_then(serde_json::Value::as_str);
     if let Some(name) = tool_name
-        && name != "Bash"
-        && name != "run_command"
+        && !matches!(
+            name,
+            "Bash" | "PowerShell" | "run_command" | "run_terminal_command"
+        )
     {
         return None;
     }
 
     let tool_input = parsed.get("tool_input")?;
-    let (command_line, harness) = if let Some(cmd) = tool_input
+    let (command_line, inferred_harness) = if let Some(cmd) = tool_input
         .get("command")
         .and_then(serde_json::Value::as_str)
     {
@@ -88,16 +154,10 @@ pub fn extract_hook_command(payload_json: &str) -> Option<HookCommandInput> {
 
     let harness = match tool_name {
         Some("run_command") => HookHarness::Antigravity,
-        Some("Bash") => HookHarness::ClaudeCode,
-        _ => harness,
+        Some("run_terminal_command") => HookHarness::GrokBuild,
+        Some("Bash" | "PowerShell") => detect_claude_compatible_harness(&parsed),
+        _ => inferred_harness,
     };
-
-    let cwd = parsed
-        .get("cwd")
-        .or_else(|| parsed.get("working_directory"))
-        .or_else(|| tool_input.get("Cwd"))
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_owned);
 
     Some(HookCommandInput {
         command_line,
@@ -106,31 +166,78 @@ pub fn extract_hook_command(payload_json: &str) -> Option<HookCommandInput> {
     })
 }
 
-/// Formats a PreToolUse `ask` prompt for Claude Code, or falls back to
-/// `remind` (`additionalContext`) for harnesses without `ask` (Antigravity).
+fn detect_claude_compatible_harness(parsed: &serde_json::Value) -> HookHarness {
+    if parsed.get("workspaceRoot").is_some() || parsed.get("sessionId").is_some() {
+        HookHarness::GrokBuild
+    } else if parsed.get("turn_id").is_some() {
+        HookHarness::Codex
+    } else {
+        HookHarness::ClaudeCode
+    }
+}
+
+/// Formats a PreToolUse `ask` prompt according to `harness`'s
+/// `agent-harness-specs` wire schema:
+/// - Claude Code & Grok Build: `hookSpecificOutput.permissionDecision = "ask"`
+/// - Antigravity CLI: `{"decision": "ask", "reason": "..."}`
+/// - Codex: falls back to `deny` (`wire_schema.ask_fallback = "deny"`)
 #[must_use]
 pub fn format_hook_ask_or_remind(harness: HookHarness, reason: String) -> Option<String> {
-    let output = match harness {
-        HookHarness::ClaudeCode => HookEnvelope {
+    match spec_for_harness(harness).ask_behavior {
+        AskBehavior::ClaudeAsk => serde_json::to_string(&HookEnvelope {
             hook_specific_output: HookOutput::Ask {
                 hook_event_name: "PreToolUse",
                 permission_decision: "ask",
                 permission_decision_reason: reason,
             },
-        },
-        HookHarness::Antigravity => HookEnvelope {
-            hook_specific_output: HookOutput::Remind {
+        })
+        .ok(),
+        AskBehavior::AntigravityAsk => serde_json::to_string(&AntigravityPreToolUseEnvelope {
+            decision: "ask",
+            reason,
+        })
+        .ok(),
+        AskBehavior::FallbackDeny => serde_json::to_string(&HookEnvelope {
+            hook_specific_output: HookOutput::Deny {
                 hook_event_name: "PreToolUse",
-                additional_context: reason,
+                permission_decision: "deny",
+                permission_decision_reason: reason,
             },
-        },
-    };
-
-    serde_json::to_string(&output).ok()
+        })
+        .ok(),
+    }
 }
 
-/// Formats a PreToolUse hook JSON envelope for `mode` and `reason`, or `None`
-/// when `mode` is [`GuardMode::Off`].
+/// Formats a PreToolUse hook JSON envelope for `harness`, `mode`, and `reason`
+/// conforming to `agent-harness-specs`, or `None` when `mode` is
+/// [`GuardMode::Off`].
+#[must_use]
+pub fn format_hook_output_for_harness(
+    harness: HookHarness,
+    mode: GuardMode,
+    reason: String,
+) -> Option<String> {
+    if mode == GuardMode::Off {
+        return None;
+    }
+
+    match spec_for_harness(harness).envelope_style {
+        EnvelopeStyle::AntigravityProtojson => {
+            let decision = match mode {
+                GuardMode::Block => "deny",
+                GuardMode::Remind => "allow",
+                GuardMode::Off => return None,
+            };
+            serde_json::to_string(&AntigravityPreToolUseEnvelope { decision, reason }).ok()
+        }
+        EnvelopeStyle::ClaudeHookSpecific
+        | EnvelopeStyle::CodexHookSpecific
+        | EnvelopeStyle::GrokHookSpecific => format_hook_output(mode, reason),
+    }
+}
+
+/// Formats a Claude-compatible PreToolUse hook JSON envelope for `mode` and
+/// `reason`, or `None` when `mode` is [`GuardMode::Off`].
 #[must_use]
 pub fn format_hook_output(mode: GuardMode, reason: String) -> Option<String> {
     let output = match mode {
@@ -160,9 +267,9 @@ pub enum GuardViolation {
     NonDefaultBaseRetarget { command: String, base: String },
 }
 
-/// Evaluates a Claude Code or Antigravity PreToolUse JSON payload and returns
-/// the hook's stdout JSON string when a PR write-guard violation is detected
-/// under `mode`, or `None` to allow silently.
+/// Evaluates a PreToolUse JSON payload and returns the harness-conformant
+/// stdout JSON string when a PR write-guard violation is detected under
+/// `mode`, or `None` to allow silently.
 #[must_use]
 pub fn evaluate_hook_payload(
     payload_json: &str,
@@ -175,7 +282,7 @@ pub fn evaluate_hook_payload(
 
     let input = extract_hook_command(payload_json)?;
     let reason = denial_message(&input.command_line, default_branch)?;
-    format_hook_output(mode, reason)
+    format_hook_output_for_harness(input.harness, mode, reason)
 }
 
 /// Inspects a shell command line and returns a human-readable denial reason if
@@ -495,6 +602,12 @@ pub(crate) fn extract_simple_commands(input: &str) -> Vec<Vec<String>> {
 }
 
 #[derive(Debug, Serialize)]
+struct AntigravityPreToolUseEnvelope {
+    decision: &'static str,
+    reason: String,
+}
+
+#[derive(Debug, Serialize)]
 struct HookEnvelope {
     #[serde(rename = "hookSpecificOutput")]
     hook_specific_output: HookOutput,
@@ -598,14 +711,18 @@ mod tests {
         );
 
         let antigravity_payload =
-            r#"{"tool_name":"run_command","tool_input":{"CommandLine":"gh pr create --fill"}}"#;
+            r#"{"toolCall":{"name":"run_command","args":{"CommandLine":"gh pr create --fill"}}}"#;
         let agy_block =
             evaluate_hook_payload(antigravity_payload, GuardMode::Block, Some("master"));
-        assert!(
-            agy_block
-                .as_deref()
-                .is_some_and(|out| out.contains("\"permissionDecision\":\"deny\""))
-        );
+        assert!(agy_block.as_deref().is_some_and(
+            |out| out.contains("\"decision\":\"deny\"") && !out.contains("hookSpecificOutput")
+        ));
+
+        let agy_remind =
+            evaluate_hook_payload(antigravity_payload, GuardMode::Remind, Some("master"));
+        assert!(agy_remind.as_deref().is_some_and(
+            |out| out.contains("\"decision\":\"allow\"") && out.contains("\"reason\"")
+        ));
 
         let remind = evaluate_hook_payload(payload, GuardMode::Remind, Some("master"));
         assert!(

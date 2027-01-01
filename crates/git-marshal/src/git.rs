@@ -1,7 +1,9 @@
 //! Read-only `gix` repository edge and pure remote URL parsing.
 
 use std::collections::BTreeSet;
+use std::ffi::OsStr;
 use std::path::Path;
+use std::process::Command;
 
 use git_marshal_core::commit::parse_commit_message;
 use git_marshal_core::forge::RepoId;
@@ -25,6 +27,71 @@ pub enum GitError {
     ResolveRevision(String, String),
     #[error("failed to read git commit graph: {0}")]
     Graph(String),
+}
+
+/// Error returned by the shared `git` subprocess helpers.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("`{command}` failed: {detail}")]
+pub struct GitCommandError {
+    pub command: String,
+    pub detail: String,
+}
+
+/// Returns `true` when `git_ref` resolves in `dir` via `git rev-parse -q --verify`.
+///
+/// # Errors
+///
+/// Returns [`GitCommandError`] if spawning `git` fails.
+pub fn has_git_ref(dir: &Path, git_ref: &str) -> Result<bool, GitCommandError> {
+    let output = Command::new("git")
+        .current_dir(dir)
+        .args(["rev-parse", "-q", "--verify", git_ref])
+        .output()
+        .map_err(|err| GitCommandError {
+            command: format!("git rev-parse -q --verify {git_ref}"),
+            detail: err.to_string(),
+        })?;
+    Ok(output.status.success())
+}
+
+/// Runs `git` with UTF-8 `args` inside `dir`, returning stdout on success.
+///
+/// # Errors
+///
+/// Returns [`GitCommandError`] if spawning `git` fails or `git` exits non-zero.
+pub fn run_git(dir: &Path, args: &[&str]) -> Result<String, GitCommandError> {
+    let os_args: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
+    run_git_os(dir, &os_args)
+}
+
+/// Runs `git` with OS-string `args` inside `dir`, returning stdout on success.
+///
+/// # Errors
+///
+/// Returns [`GitCommandError`] if spawning `git` fails or `git` exits non-zero.
+pub fn run_git_os(dir: &Path, args: &[&OsStr]) -> Result<String, GitCommandError> {
+    let display_cmd = args
+        .iter()
+        .map(|arg| arg.to_string_lossy())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let output = Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .map_err(|err| GitCommandError {
+            command: format!("git {display_cmd}"),
+            detail: err.to_string(),
+        })?;
+
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    } else {
+        Err(GitCommandError {
+            command: format!("git {display_cmd}"),
+            detail: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+        })
+    }
 }
 
 /// Parses a GitHub SSH or HTTPS remote URL into a [`RepoId`].

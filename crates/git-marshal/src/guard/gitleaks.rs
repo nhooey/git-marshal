@@ -7,6 +7,7 @@ use git_marshal_core::shell_words::{DEFAULT_MAX_DEPTH, SimpleCommand, parse_comm
 use serde::Serialize;
 
 use crate::body::guard::{HookHarness, strip_env_and_wrappers};
+use crate::body::harness_spec::spec_for_harness;
 use crate::guard::parse_git_global_prefix;
 
 /// Diagnostic entry written to `--debug-log` / `GIT_MARSHAL_GUARD_DEBUG_LOG`.
@@ -28,10 +29,7 @@ impl GuardDebugEntry {
         rule: &'static str,
         cwd: &Path,
     ) -> Self {
-        let harness_label = match harness {
-            HookHarness::ClaudeCode => "claude-code",
-            HookHarness::Antigravity => "antigravity",
-        };
+        let harness_label = spec_for_harness(harness).debug_label;
         Self {
             harness: harness_label,
             decision,

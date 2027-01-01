@@ -702,46 +702,23 @@ impl StackWorktreeEdge for GitStackWorktreeEdge {
     }
 }
 
+fn map_git_error(err: crate::git::GitCommandError) -> StackBuildError {
+    StackBuildError::Git {
+        command: err.command,
+        detail: err.detail,
+    }
+}
+
 fn has_git_ref(dir: &Path, git_ref: &str) -> Result<bool, StackBuildError> {
-    let output = Command::new("git")
-        .current_dir(dir)
-        .args(["rev-parse", "-q", "--verify", git_ref])
-        .output()
-        .map_err(|err| StackBuildError::Git {
-            command: format!("git rev-parse -q --verify {git_ref}"),
-            detail: err.to_string(),
-        })?;
-    Ok(output.status.success())
+    crate::git::has_git_ref(dir, git_ref).map_err(map_git_error)
 }
 
 fn run_git(dir: &Path, args: &[&str]) -> Result<String, StackBuildError> {
-    let os_args: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
-    run_git_os(dir, &os_args)
+    crate::git::run_git(dir, args).map_err(map_git_error)
 }
 
 fn run_git_os(dir: &Path, args: &[&OsStr]) -> Result<String, StackBuildError> {
-    let display_cmd = args
-        .iter()
-        .map(|arg| arg.to_string_lossy())
-        .collect::<Vec<_>>()
-        .join(" ");
-    let output = Command::new("git")
-        .current_dir(dir)
-        .args(args)
-        .output()
-        .map_err(|err| StackBuildError::Git {
-            command: format!("git {display_cmd}"),
-            detail: err.to_string(),
-        })?;
-
-    if output.status.success() {
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-    } else {
-        Err(StackBuildError::Git {
-            command: format!("git {display_cmd}"),
-            detail: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-        })
-    }
+    crate::git::run_git_os(dir, args).map_err(map_git_error)
 }
 
 #[cfg(test)]

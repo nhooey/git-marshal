@@ -2,3 +2,4 @@
 
 pub mod edit;
 pub mod guard;
+pub mod harness_spec;

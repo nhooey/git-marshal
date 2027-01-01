@@ -560,26 +560,12 @@ fn load_push_mode_preferences(toplevel: &Path) -> PushMode {
 }
 
 fn read_skill_preference_files(skill: &str, toplevel: &Path) -> Vec<String> {
-    let filename = format!("{skill}.preferences.md");
-    let user_path = std::env::var("CLAUDE_CONFIG_DIR")
-        .ok()
-        .map(|dir| PathBuf::from(dir).join("skills").join(&filename))
-        .or_else(|| {
-            std::env::var("HOME").ok().map(|home| {
-                PathBuf::from(home)
-                    .join(".claude")
-                    .join("skills")
-                    .join(&filename)
-            })
-        });
-
-    let project_path = toplevel.join(".agents").join("skills").join(&filename);
-
-    user_path
-        .into_iter()
-        .chain(std::iter::once(project_path))
-        .filter_map(|path| std::fs::read_to_string(path).ok())
-        .collect()
+    crate::body::harness_spec::resolve_skill_preference_paths_with(skill, toplevel, &|key| {
+        std::env::var(key).ok()
+    })
+    .into_iter()
+    .filter_map(|path| std::fs::read_to_string(path).ok())
+    .collect()
 }
 
 fn git_stdout(dir: &Path, args: &[&str]) -> Option<String> {

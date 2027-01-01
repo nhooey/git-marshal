@@ -113,20 +113,17 @@ where
                 .conflicts
                 .iter()
                 .flat_map(|c| {
-                    let unit_prs = c.unit.iter().flat_map(|unit_id| {
-                        plan.units
-                            .iter()
-                            .filter(move |u| &u.unit == unit_id)
-                            .flat_map(|u| u.pull_requests.iter().cloned())
-                    });
+                    let unit_prs = c
+                        .unit
+                        .iter()
+                        .flat_map(|unit_id| unit_pull_requests(plan, unit_id));
                     std::iter::once(c.pull_request.clone()).chain(unit_prs)
                 })
-                .chain(failed_unit_ids.into_iter().flat_map(|unit_id| {
-                    plan.units
-                        .iter()
-                        .filter(move |u| &u.unit == unit_id)
-                        .flat_map(|u| u.pull_requests.iter().cloned())
-                }))
+                .chain(
+                    failed_unit_ids
+                        .into_iter()
+                        .flat_map(|unit_id| unit_pull_requests(plan, unit_id)),
+                )
                 .collect();
 
             let next_excluded: BTreeSet<PrRef> =
@@ -142,6 +139,16 @@ where
     Ok(TestResults {
         repositories: repo_results,
     })
+}
+
+fn unit_pull_requests<'a>(
+    plan: &'a MergePlan,
+    unit_id: &'a PrRef,
+) -> impl Iterator<Item = PrRef> + 'a {
+    plan.units
+        .iter()
+        .filter(move |u| &u.unit == unit_id)
+        .flat_map(|u| u.pull_requests.iter().cloned())
 }
 
 /// Pure transitive closure of pull requests that depend on any PR in
@@ -173,69 +180,76 @@ mod tests {
     use crate::merge::test_runner::test_support::{FakeWorkspace, planned_pr};
     use crate::merge::test_runner::{STEP_BISECT, STEP_MERGE_CANDIDATES, STEP_TEST};
 
-    #[test]
-    fn budget_exhausted_excludes_downstream_repo_dependents()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn single_unit(pr: &PrRef, repository: &str) -> Unit {
+        Unit {
+            unit: pr.clone(),
+            kind: UnitKind::Single,
+            repository: repository.to_owned(),
+            stack_id: None,
+            pull_requests: vec![pr.clone()],
+            cut_at: None,
+            below_cut: vec![pr.clone()],
+        }
+    }
+
+    fn planned_repo(
+        repository: &str,
+        default_tip: Option<&str>,
+        checkout: Option<&str>,
+        checkout_error: Option<&str>,
+        units: Vec<PrRef>,
+    ) -> PlannedRepo {
+        PlannedRepo {
+            repository: repository.to_owned(),
+            default_branch: Some("master".to_owned()),
+            default_tip: default_tip.map(str::to_owned),
+            checkout: checkout.map(str::to_owned),
+            checkout_error: checkout_error.map(str::to_owned),
+            units,
+        }
+    }
+
+    fn two_repo_fixture_plan(
+        include_missing_repo: bool,
+        edges: Vec<Edge>,
+    ) -> Result<(PrRef, PrRef, PrRef, MergePlan), Box<dyn std::error::Error>> {
         let pr_a1 = PrRef::parse("owner/repo-a#1")?;
         let pr_a2 = PrRef::parse("owner/repo-a#2")?;
         let pr_b1 = PrRef::parse("owner/repo-b#1")?;
 
+        let mut repositories = vec![planned_repo(
+            "owner/repo-a",
+            Some("base-a"),
+            Some("/tmp/repo-a"),
+            None,
+            vec![pr_a1.clone(), pr_a2.clone()],
+        )];
+        if include_missing_repo {
+            repositories.push(planned_repo(
+                "owner/repo-missing",
+                None,
+                None,
+                Some("not cloned"),
+                Vec::new(),
+            ));
+        }
+        repositories.push(planned_repo(
+            "owner/repo-b",
+            Some("base-b"),
+            Some("/tmp/repo-b"),
+            None,
+            vec![pr_b1.clone()],
+        ));
+
         let plan = MergePlan {
             owner: "owner".to_owned(),
-            repositories: vec![
-                PlannedRepo {
-                    repository: "owner/repo-a".to_owned(),
-                    default_branch: Some("master".to_owned()),
-                    default_tip: Some("base-a".to_owned()),
-                    checkout: Some("/tmp/repo-a".to_owned()),
-                    checkout_error: None,
-                    units: vec![pr_a1.clone(), pr_a2.clone()],
-                },
-                PlannedRepo {
-                    repository: "owner/repo-b".to_owned(),
-                    default_branch: Some("master".to_owned()),
-                    default_tip: Some("base-b".to_owned()),
-                    checkout: Some("/tmp/repo-b".to_owned()),
-                    checkout_error: None,
-                    units: vec![pr_b1.clone()],
-                },
-            ],
+            repositories,
             units: vec![
-                Unit {
-                    unit: pr_a1.clone(),
-                    kind: UnitKind::Single,
-                    repository: "owner/repo-a".to_owned(),
-                    stack_id: None,
-                    pull_requests: vec![pr_a1.clone()],
-                    cut_at: None,
-                    below_cut: vec![pr_a1.clone()],
-                },
-                Unit {
-                    unit: pr_a2.clone(),
-                    kind: UnitKind::Single,
-                    repository: "owner/repo-a".to_owned(),
-                    stack_id: None,
-                    pull_requests: vec![pr_a2.clone()],
-                    cut_at: None,
-                    below_cut: vec![pr_a2.clone()],
-                },
-                Unit {
-                    unit: pr_b1.clone(),
-                    kind: UnitKind::Single,
-                    repository: "owner/repo-b".to_owned(),
-                    stack_id: None,
-                    pull_requests: vec![pr_b1.clone()],
-                    cut_at: None,
-                    below_cut: vec![pr_b1.clone()],
-                },
+                single_unit(&pr_a1, "owner/repo-a"),
+                single_unit(&pr_a2, "owner/repo-a"),
+                single_unit(&pr_b1, "owner/repo-b"),
             ],
-            edges: vec![Edge {
-                pull_request: pr_b1.clone(),
-                depends_on: pr_a1.clone(),
-                source: EdgeSource::DependsOn,
-                detail: None,
-                target: EdgeTarget::Listed,
-            }],
+            edges,
             pull_requests: vec![
                 planned_pr("owner/repo-a", 1, "sha-a1", &pr_a1, PrOutcome::Ready),
                 planned_pr("owner/repo-a", 2, "sha-a2", &pr_a2, PrOutcome::Ready),
@@ -243,6 +257,24 @@ mod tests {
             ],
             unlisted_pull_requests: Vec::new(),
         };
+        Ok((pr_a1, pr_a2, pr_b1, plan))
+    }
+
+    #[test]
+    fn budget_exhausted_excludes_downstream_repo_dependents()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let pr_a1 = PrRef::parse("owner/repo-a#1")?;
+        let pr_b1 = PrRef::parse("owner/repo-b#1")?;
+        let (_, _, _, plan) = two_repo_fixture_plan(
+            false,
+            vec![Edge {
+                pull_request: pr_b1,
+                depends_on: pr_a1,
+                source: EdgeSource::DependsOn,
+                detail: None,
+                target: EdgeTarget::Listed,
+            }],
+        )?;
 
         let config = TestRunnerConfig {
             test_command: "true".to_owned(),
@@ -272,75 +304,7 @@ mod tests {
     #[test]
     fn emits_progress_sequence_across_bisecting_and_passing_repos()
     -> Result<(), Box<dyn std::error::Error>> {
-        let pr_a1 = PrRef::parse("owner/repo-a#1")?;
-        let pr_a2 = PrRef::parse("owner/repo-a#2")?;
-        let pr_b1 = PrRef::parse("owner/repo-b#1")?;
-
-        let plan = MergePlan {
-            owner: "owner".to_owned(),
-            repositories: vec![
-                PlannedRepo {
-                    repository: "owner/repo-a".to_owned(),
-                    default_branch: Some("master".to_owned()),
-                    default_tip: Some("base-a".to_owned()),
-                    checkout: Some("/tmp/repo-a".to_owned()),
-                    checkout_error: None,
-                    units: vec![pr_a1.clone(), pr_a2.clone()],
-                },
-                PlannedRepo {
-                    repository: "owner/repo-missing".to_owned(),
-                    default_branch: Some("master".to_owned()),
-                    default_tip: None,
-                    checkout: None,
-                    checkout_error: Some("not cloned".to_owned()),
-                    units: Vec::new(),
-                },
-                PlannedRepo {
-                    repository: "owner/repo-b".to_owned(),
-                    default_branch: Some("master".to_owned()),
-                    default_tip: Some("base-b".to_owned()),
-                    checkout: Some("/tmp/repo-b".to_owned()),
-                    checkout_error: None,
-                    units: vec![pr_b1.clone()],
-                },
-            ],
-            units: vec![
-                Unit {
-                    unit: pr_a1.clone(),
-                    kind: UnitKind::Single,
-                    repository: "owner/repo-a".to_owned(),
-                    stack_id: None,
-                    pull_requests: vec![pr_a1.clone()],
-                    cut_at: None,
-                    below_cut: vec![pr_a1.clone()],
-                },
-                Unit {
-                    unit: pr_a2.clone(),
-                    kind: UnitKind::Single,
-                    repository: "owner/repo-a".to_owned(),
-                    stack_id: None,
-                    pull_requests: vec![pr_a2.clone()],
-                    cut_at: None,
-                    below_cut: vec![pr_a2.clone()],
-                },
-                Unit {
-                    unit: pr_b1.clone(),
-                    kind: UnitKind::Single,
-                    repository: "owner/repo-b".to_owned(),
-                    stack_id: None,
-                    pull_requests: vec![pr_b1.clone()],
-                    cut_at: None,
-                    below_cut: vec![pr_b1.clone()],
-                },
-            ],
-            edges: Vec::new(),
-            pull_requests: vec![
-                planned_pr("owner/repo-a", 1, "sha-a1", &pr_a1, PrOutcome::Ready),
-                planned_pr("owner/repo-a", 2, "sha-a2", &pr_a2, PrOutcome::Ready),
-                planned_pr("owner/repo-b", 1, "sha-b1", &pr_b1, PrOutcome::Ready),
-            ],
-            unlisted_pull_requests: Vec::new(),
-        };
+        let (_, pr_a2, _, plan) = two_repo_fixture_plan(true, Vec::new())?;
 
         let config = TestRunnerConfig {
             test_command: "true".to_owned(),
