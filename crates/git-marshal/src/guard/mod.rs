@@ -12,8 +12,10 @@ pub mod restore;
 use std::path::{Path, PathBuf};
 
 use crate::body::guard::{
-    GuardMode, denial_message, extract_hook_command, format_hook_ask_or_remind, format_hook_output,
+    GuardMode, denial_message, extract_hook_command, format_hook_ask_or_remind,
+    format_hook_output_for_harness,
 };
+use crate::body::harness_spec::{AskBehavior, spec_for_harness};
 use crate::guard::branch_name::{BranchListReader, evaluate_branch_name_guard};
 use crate::guard::gitleaks::{GuardDebugEntry, evaluate_gitleaks_guard};
 use crate::guard::pre_push::{NoiseCommitReader, evaluate_push_noise_guard};
@@ -178,7 +180,7 @@ pub fn evaluate_guard_payload_with_trace<
 
     if let Some(reason) = denial_message(&input.command_line, default_branch) {
         return GuardEvaluation {
-            output: format_hook_output(mode, reason),
+            output: format_hook_output_for_harness(input.harness, mode, reason),
             debug: Some(GuardDebugEntry::new(
                 input.harness,
                 mode_decision,
@@ -190,7 +192,7 @@ pub fn evaluate_guard_payload_with_trace<
 
     if let Some(reason) = evaluate_gitleaks_guard(&input.command_line) {
         return GuardEvaluation {
-            output: format_hook_output(mode, reason),
+            output: format_hook_output_for_harness(input.harness, mode, reason),
             debug: Some(GuardDebugEntry::new(
                 input.harness,
                 mode_decision,
@@ -204,7 +206,7 @@ pub fn evaluate_guard_payload_with_trace<
         evaluate_restore_guard(&input.command_line, &effective_cwd, status_checker)
     {
         return GuardEvaluation {
-            output: format_hook_output(mode, reason),
+            output: format_hook_output_for_harness(input.harness, mode, reason),
             debug: Some(GuardDebugEntry::new(
                 input.harness,
                 mode_decision,
@@ -217,7 +219,7 @@ pub fn evaluate_guard_payload_with_trace<
     match evaluate_push_mode_guard(&input.command_line, &effective_cwd, push_mode_edge) {
         PushModeDecision::Block(reason) => {
             return GuardEvaluation {
-                output: format_hook_output(mode, reason),
+                output: format_hook_output_for_harness(input.harness, mode, reason),
                 debug: Some(GuardDebugEntry::new(
                     input.harness,
                     mode_decision,
@@ -227,9 +229,9 @@ pub fn evaluate_guard_payload_with_trace<
             };
         }
         PushModeDecision::Ask(reason) => {
-            let decision = match input.harness {
-                crate::body::guard::HookHarness::ClaudeCode => "ask",
-                crate::body::guard::HookHarness::Antigravity => "remind",
+            let decision = match spec_for_harness(input.harness).ask_behavior {
+                AskBehavior::ClaudeAsk | AskBehavior::AntigravityAsk => "ask",
+                AskBehavior::FallbackDeny => "deny",
             };
             return GuardEvaluation {
                 output: format_hook_ask_or_remind(input.harness, reason),
@@ -248,7 +250,7 @@ pub fn evaluate_guard_payload_with_trace<
         evaluate_push_noise_guard(&input.command_line, &effective_cwd, noise_reader)
     {
         return GuardEvaluation {
-            output: format_hook_output(GuardMode::Remind, reminder),
+            output: format_hook_output_for_harness(input.harness, GuardMode::Remind, reminder),
             debug: Some(GuardDebugEntry::new(
                 input.harness,
                 "remind",
@@ -262,7 +264,7 @@ pub fn evaluate_guard_payload_with_trace<
         evaluate_branch_name_guard(&input.command_line, &effective_cwd, branch_reader)
     {
         return GuardEvaluation {
-            output: format_hook_output(GuardMode::Remind, reminder),
+            output: format_hook_output_for_harness(input.harness, GuardMode::Remind, reminder),
             debug: Some(GuardDebugEntry::new(
                 input.harness,
                 "remind",

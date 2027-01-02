@@ -80,13 +80,19 @@ impl FileReminderStore {
         Self { record_dir }
     }
 
-    /// Creates a [`FileReminderStore`] using the standard hook data directory.
+    /// Creates a [`FileReminderStore`] using the standard hook data directory
+    /// (`CLAUDE_PLUGIN_DATA`, `PLUGIN_DATA`, or `GROK_PLUGIN_DATA` per
+    /// `agent-harness-specs`).
     #[must_use]
     pub fn from_env() -> Self {
-        let base = std::env::var("CLAUDE_PLUGIN_DATA")
-            .ok()
-            .filter(|val| !val.trim().is_empty())
-            .map(PathBuf::from)
+        let base = ["CLAUDE_PLUGIN_DATA", "PLUGIN_DATA", "GROK_PLUGIN_DATA"]
+            .into_iter()
+            .find_map(|key| {
+                std::env::var(key)
+                    .ok()
+                    .filter(|val| !val.trim().is_empty())
+                    .map(PathBuf::from)
+            })
             .unwrap_or_else(|| std::env::temp_dir().join("git-skills-hooks"));
         Self {
             record_dir: base.join("pull-request-watcher-reminders"),
@@ -173,13 +179,15 @@ pub fn parse_post_tool_use_payload(
 
     let session_id = parsed
         .get("session_id")
+        .or_else(|| parsed.get("sessionId"))
         .or_else(|| parsed.get("conversation_id"))
+        .or_else(|| parsed.get("conversationId"))
         .and_then(serde_json::Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
 
-    let outcome = extract_tool_outcome(parsed.get("tool_response"));
+    let outcome = extract_tool_outcome(&parsed);
 
     Some(PostToolUseInput {
         harness: hook_cmd.harness,
@@ -321,8 +329,32 @@ pub fn evaluate_post_tool_use<F: Forge, R: ReminderStore>(
     })
 }
 
-fn extract_tool_outcome(tool_response: Option<&serde_json::Value>) -> ToolOutcome {
-    let Some(obj) = tool_response.and_then(serde_json::Value::as_object) else {
+fn extract_tool_outcome(payload: &serde_json::Value) -> ToolOutcome {
+    if payload
+        .get("error")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|err| !err.trim().is_empty())
+    {
+        return ToolOutcome::Failed;
+    }
+
+    let response = payload
+        .get("tool_response")
+        .or_else(|| payload.get("toolResult"))
+        .or_else(|| payload.get("tool_result"))
+        .or_else(|| payload.get("result"));
+
+    if let Some(raw_text) = response.and_then(serde_json::Value::as_str) {
+        if raw_text.contains("[rejected]")
+            || raw_text.contains("[remote rejected]")
+            || raw_text.contains("error: failed to push")
+        {
+            return ToolOutcome::Failed;
+        }
+        return ToolOutcome::Ok;
+    }
+
+    let Some(obj) = response.and_then(serde_json::Value::as_object) else {
         return ToolOutcome::Ok;
     };
 

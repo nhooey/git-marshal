@@ -1,0 +1,161 @@
+schema_version: 1
+source_repo: nhooey/agent-harness-specs
+source_commit: 23c918f
+
+hook_modes:
+  - off
+  - remind
+  - block
+
+root_env_overrides:
+  CLAUDE_CONFIG_DIR:
+    harness: claude-code
+    replaces: $HOME/.claude
+  CODEX_HOME:
+    harness: codex
+    replaces: $HOME/.codex
+  OPENCODE_CONFIG_DIR:
+    harness: opencode
+    replaces: $XDG_CONFIG_HOME/opencode
+  GROK_HOME:
+    harness: grok-build
+    replaces: $HOME/.grok
+
+harnesses:
+  claude-code:
+    envelope_style: claude_hook_specific
+    exit_code_block: 2
+    ask_fallback: null
+    config_dir: $HOME/.claude
+    data_dir: $HOME/.claude
+    shell_tools:
+      - Bash
+      - PowerShell
+    command_arg_key: command
+    pre_tool_use:
+      native_name: PreToolUse
+      capabilities:
+        - observe
+        - block
+        - ask_user
+        - defer
+        - mutate_input
+        - inject_context
+      input_tool_name_path: tool_name
+      input_tool_args_path: tool_input
+      deny_envelope:
+        hookSpecificOutput:
+          hookEventName: PreToolUse
+          permissionDecision: deny
+      ask_envelope:
+        hookSpecificOutput:
+          hookEventName: PreToolUse
+          permissionDecision: ask
+      remind_envelope:
+        hookSpecificOutput:
+          hookEventName: PreToolUse
+          additionalContext: ""
+    post_tool_use:
+      native_name: PostToolUse
+      input_tool_result_path: tool_response
+
+  antigravity-cli:
+    envelope_style: antigravity_protojson
+    exit_code_block: 0
+    ask_fallback: null
+    config_dir: $HOME/.gemini/config
+    data_dir: $HOME/.gemini/antigravity-cli
+    shell_tools:
+      - run_command
+    command_arg_key: CommandLine
+    pre_tool_use:
+      native_name: PreToolUse
+      capabilities:
+        - observe
+        - block
+        - ask_user
+        - force_ask
+        - mutate_input
+      input_tool_name_path: toolCall.name
+      input_tool_args_path: toolCall.args
+      deny_envelope:
+        decision: deny
+      ask_envelope:
+        decision: ask
+      remind_envelope:
+        decision: allow
+    post_tool_use:
+      native_name: PostToolUse
+      input_tool_result_path: result
+
+  codex:
+    envelope_style: codex_hook_specific
+    exit_code_block: 2
+    ask_fallback: deny
+    config_dir: $CODEX_HOME
+    data_dir: $CODEX_HOME
+    shell_tools:
+      - Bash
+    command_arg_key: command
+    pre_tool_use:
+      native_name: PreToolUse
+      capabilities:
+        - observe
+        - block
+        - mutate_input
+        - inject_context
+      input_tool_name_path: tool_name
+      input_tool_args_path: tool_input
+      deny_envelope:
+        hookSpecificOutput:
+          hookEventName: PreToolUse
+          permissionDecision: deny
+      ask_envelope:
+        hookSpecificOutput:
+          hookEventName: PreToolUse
+          permissionDecision: deny
+      remind_envelope:
+        hookSpecificOutput:
+          hookEventName: PreToolUse
+          additionalContext: ""
+    post_tool_use:
+      native_name: PostToolUse
+      input_tool_result_path: tool_response
+
+  grok-build:
+    envelope_style: grok_hook_specific
+    exit_code_block: 2
+    ask_fallback: null
+    config_dir: $GROK_HOME
+    data_dir: $GROK_HOME
+    shell_tools:
+      - run_terminal_command
+      - Bash
+    command_arg_key: command
+    pre_tool_use:
+      native_name: PreToolUse
+      capabilities:
+        - observe
+        - block
+        - ask_user
+        - force_ask
+        - defer
+        - mutate_input
+        - inject_context
+      input_tool_name_path: tool_name
+      input_tool_args_path: tool_input
+      deny_envelope:
+        hookSpecificOutput:
+          hookEventName: PreToolUse
+          permissionDecision: deny
+      ask_envelope:
+        hookSpecificOutput:
+          hookEventName: PreToolUse
+          permissionDecision: ask
+      remind_envelope:
+        hookSpecificOutput:
+          hookEventName: PreToolUse
+          additionalContext: ""
+    post_tool_use:
+      native_name: PostToolUse
+      input_tool_result_path: tool_response

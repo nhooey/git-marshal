@@ -9,7 +9,7 @@ use git_marshal_core::commit::{
     CommitLintPolicy, ViolationSeverity, lint_commit_message, strip_git_commit_comments,
 };
 
-use crate::body::guard::{GuardMode, mode_from_preferences};
+use crate::body::guard::{GuardMode, extract_hook_cwd, mode_from_preferences};
 use crate::cli::common::{
     CliAuthOverrides, build_github_forge, load_privacy_config, load_single_commit_policy,
     read_preference_files,
@@ -52,15 +52,8 @@ pub(crate) fn run_guard(explicit_mode: Option<GuardModeArg>, debug_log: Option<&
         return 0;
     }
 
-    let cwd_from_payload = serde_json::from_str::<serde_json::Value>(&payload)
-        .ok()
-        .and_then(|val| {
-            val.get("cwd")
-                .or_else(|| val.get("working_directory"))
-                .or_else(|| val.get("tool_input").and_then(|input| input.get("Cwd")))
-                .and_then(serde_json::Value::as_str)
-                .map(PathBuf::from)
-        })
+    let cwd_from_payload = extract_hook_cwd(&payload)
+        .map(PathBuf::from)
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
 
     let mode = match explicit_mode {

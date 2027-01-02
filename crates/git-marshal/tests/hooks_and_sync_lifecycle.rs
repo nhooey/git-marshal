@@ -363,9 +363,15 @@ fn guard_detects_throwaway_noise_gitleaks_bypass_and_writes_debug_log()
     let noise_reader = FakeNoiseReader {
         commits: vec![("abc1234567".to_owned(), "wip: half baked".to_owned())],
     };
-    for payload in [
-        r#"{"tool_name":"Bash","tool_input":{"command":"git push origin feat"}}"#,
-        r#"{"tool_name":"run_command","tool_input":{"CommandLine":"git push origin feat"}}"#,
+    for (payload, expected_remind) in [
+        (
+            r#"{"tool_name":"Bash","tool_input":{"command":"git push origin feat"}}"#,
+            "\"additionalContext\"",
+        ),
+        (
+            r#"{"tool_name":"run_command","tool_input":{"CommandLine":"git push origin feat"}}"#,
+            "\"decision\":\"allow\"",
+        ),
     ] {
         let out = evaluate_guard_payload(
             payload,
@@ -376,16 +382,25 @@ fn guard_detects_throwaway_noise_gitleaks_bypass_and_writes_debug_log()
             &noise_reader,
         )
         .ok_or("expected noise reminder")?;
-        assert!(out.contains("\"additionalContext\""));
+        assert!(out.contains(expected_remind));
         assert!(out.contains("wip: half baked"));
     }
 
     // `gitleaks` / hook-bypass guard for both Claude Code and Antigravity.
     let no_noise = FakeNoiseReader::empty();
-    for payload in [
-        r#"{"tool_name":"Bash","tool_input":{"command":"git commit --no-verify -m 'Skip'"}}"#,
-        r#"{"tool_name":"run_command","tool_input":{"CommandLine":"SKIP=gitleaks git commit -m 'Skip'"}}"#,
-        r#"{"tool_name":"run_command","tool_input":{"CommandLine":"git push --no-verify origin feat"}}"#,
+    for (payload, expected_deny) in [
+        (
+            r#"{"tool_name":"Bash","tool_input":{"command":"git commit --no-verify -m 'Skip'"}}"#,
+            "\"permissionDecision\":\"deny\"",
+        ),
+        (
+            r#"{"tool_name":"run_command","tool_input":{"CommandLine":"SKIP=gitleaks git commit -m 'Skip'"}}"#,
+            "\"decision\":\"deny\"",
+        ),
+        (
+            r#"{"tool_name":"run_command","tool_input":{"CommandLine":"git push --no-verify origin feat"}}"#,
+            "\"decision\":\"deny\"",
+        ),
     ] {
         let eval = evaluate_guard_payload_with_trace(
             payload,
@@ -397,9 +412,11 @@ fn guard_detects_throwaway_noise_gitleaks_bypass_and_writes_debug_log()
             &AllowPushEdge,
             &EmptyBranches,
         );
-        assert!(eval.output.as_deref().is_some_and(|out| {
-            out.contains("\"permissionDecision\":\"deny\"") && out.contains("gitleaks")
-        }));
+        assert!(
+            eval.output
+                .as_deref()
+                .is_some_and(|out| { out.contains(expected_deny) && out.contains("gitleaks") })
+        );
         assert_eq!(
             eval.debug.as_ref().map(|d| (d.decision, d.rule)),
             Some(("deny", "gitleaks-guard"))

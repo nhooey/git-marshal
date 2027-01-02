@@ -73,12 +73,15 @@ where
     }
 
     if non_empty(&env_var, "ANTIGRAVITY_AGENT").is_some()
-        && let (Some(app_data_dir), Some(conversation_id)) = (
-            non_empty(&env_var, "ANTIGRAVITY_APP_DATA_DIR"),
-            non_empty(&env_var, "ANTIGRAVITY_CONVERSATION_ID"),
-        )
+        && let Some(conversation_id) = non_empty(&env_var, "ANTIGRAVITY_CONVERSATION_ID")
+        && let Some(app_data_dir) = non_empty(&env_var, "ANTIGRAVITY_APP_DATA_DIR")
+            .map(PathBuf::from)
+            .or_else(|| {
+                non_empty(&env_var, "HOME")
+                    .map(|home| PathBuf::from(home).join(".gemini").join("antigravity-cli"))
+            })
     {
-        let transcript_path = PathBuf::from(app_data_dir)
+        let transcript_path = app_data_dir
             .join("brain")
             .join(conversation_id)
             .join(".system_generated")
@@ -227,12 +230,11 @@ fn find_claude_session_transcript<F>(env_var: &F, session_id: &str) -> Option<Pa
 where
     F: Fn(&str) -> Option<String>,
 {
-    let projects_dir = non_empty(env_var, "CLAUDE_CONFIG_DIR")
-        .map(|dir| PathBuf::from(dir).join("projects"))
-        .or_else(|| {
-            non_empty(env_var, "HOME")
-                .map(|home| PathBuf::from(home).join(".claude").join("projects"))
-        })?;
+    let projects_dir = crate::body::harness_spec::resolve_discovery_root_with(
+        &crate::body::harness_spec::DISCOVERY_ROOT_SPECS[0],
+        env_var,
+    )?
+    .join("projects");
 
     let filename = format!("{session_id}.jsonl");
     let entries = std::fs::read_dir(projects_dir).ok()?;

@@ -24,10 +24,15 @@ pub struct Attribution {
 
 impl Attribution {
     /// Constructs a validated [`Attribution`], normalizing `harness` to
-    /// lowercase and preserving `model` verbatim after trimming.
+    /// lowercase (collapsing `agent-harness-specs`'s `antigravity-cli` ID to
+    /// `antigravity`) and preserving `model` verbatim after trimming.
     #[must_use]
     pub fn new(harness: &str, model: &str) -> Option<Self> {
-        let normalized_harness = harness.trim().to_ascii_lowercase();
+        let lower_harness = harness.trim().to_ascii_lowercase();
+        let normalized_harness = match lower_harness.as_str() {
+            "antigravity-cli" => "antigravity".to_owned(),
+            _ => lower_harness,
+        };
         let trimmed_model = model.trim();
         if normalized_harness.is_empty() || trimmed_model.is_empty() {
             return None;
@@ -125,6 +130,12 @@ const MODEL_FAMILIES: &[FamilyTiers] = &[
         markers: &["gpt", "codex", "o1", "o3", "o4"],
         prefixes: &["gpt", "o1", "o3", "o4"],
         tiers: &[("mini", 10), ("nano", 10), ("pro", 30)],
+        default_tier: 20,
+    },
+    FamilyTiers {
+        markers: &["grok"],
+        prefixes: &["grok"],
+        tiers: &[("heavy", 30), ("mini", 10), ("fast", 10)],
         default_tier: 20,
     },
 ];

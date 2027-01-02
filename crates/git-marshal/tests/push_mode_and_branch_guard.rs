@@ -90,8 +90,13 @@ fn push_mode_2_denies_all_default_branch_forms_and_allows_feature_dry_run_and_ta
         let Some(rendered) = out else {
             return Err(format!("expected Mode 2 block for fixture `{fixture}`").into());
         };
+        let expected_deny = if fixture.contains("antigravity") {
+            "\"decision\":\"deny\""
+        } else {
+            "\"permissionDecision\":\"deny\""
+        };
         assert!(
-            rendered.contains("\"permissionDecision\":\"deny\""),
+            rendered.contains(expected_deny),
             "expected deny for `{fixture}`: {rendered}"
         );
         assert!(
@@ -158,7 +163,7 @@ fn push_mode_3_unset_unattended_and_detached_head_behave_per_spec()
     let claude_master = read_fixture("push_mode", "mode2-master.json")?;
     let bare_push = read_fixture("push_mode", "bare-git-push.json")?;
 
-    // Mode 3: Claude Code emits `ask`, Antigravity falls back to `remind`.
+    // Mode 3: both Claude Code and Antigravity CLI emit native `ask` envelopes.
     let mode3_edge = FakePushEdge {
         ctx: LocalPushContext {
             current_branch: Some("feat-x".to_owned()),
@@ -182,7 +187,7 @@ fn push_mode_3_unset_unattended_and_detached_head_behave_per_spec()
             .as_deref()
             .is_some_and(|out| out.contains("\"permissionDecision\":\"ask\""))
     );
-    let agy_remind = evaluate_guard_payload_full(
+    let agy_ask = evaluate_guard_payload_full(
         &agy_feat,
         GuardMode::Block,
         Path::new("."),
@@ -192,11 +197,9 @@ fn push_mode_3_unset_unattended_and_detached_head_behave_per_spec()
         &mode3_edge,
         &empty_branches,
     );
-    assert!(
-        agy_remind
-            .as_deref()
-            .is_some_and(|out| out.contains("\"additionalContext\""))
-    );
+    assert!(agy_ask.as_deref().is_some_and(
+        |out| out.contains("\"decision\":\"ask\"") && !out.contains("hookSpecificOutput")
+    ));
 
     // Unset mode: feature branch silent, default branch asks, unattended blocks.
     let unset_edge = FakePushEdge {
@@ -439,9 +442,20 @@ fn branch_name_guard_reminds_on_invalid_and_allows_valid_and_excluded_commands()
         let Some(rendered) = out else {
             return Err(format!("expected branch-name reminder for `{fixture}`").into());
         };
+        let is_antigravity = payload.contains("\"run_command\"");
+        let expected_remind = if is_antigravity {
+            "\"decision\":\"allow\""
+        } else {
+            "\"additionalContext\""
+        };
+        let forbidden_deny = if is_antigravity {
+            "\"decision\":\"deny\""
+        } else {
+            "\"permissionDecision\""
+        };
         assert!(
-            rendered.contains("\"additionalContext\"")
-                && !rendered.contains("\"permissionDecision\"")
+            rendered.contains(expected_remind)
+                && !rendered.contains(forbidden_deny)
                 && rendered.contains("Branch-name guard (`git-hygiene-and-workflows`):"),
             "unexpected reminder for `{fixture}`: {rendered}"
         );

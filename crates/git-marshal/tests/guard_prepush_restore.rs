@@ -38,7 +38,18 @@ fn dual_vocabulary_claude_and_antigravity_payloads_and_modes()
     let no_noise = FakeNoiseReader::empty();
     let cwd = Path::new(".");
 
-    for payload in [&claude, &antigravity] {
+    for (payload, expected_deny, expected_remind) in [
+        (
+            &claude,
+            "\"permissionDecision\":\"deny\"",
+            "\"additionalContext\"",
+        ),
+        (
+            &antigravity,
+            "\"decision\":\"deny\"",
+            "\"decision\":\"allow\"",
+        ),
+    ] {
         let block = evaluate_guard_payload(
             payload,
             GuardMode::Block,
@@ -50,7 +61,7 @@ fn dual_vocabulary_claude_and_antigravity_payloads_and_modes()
         assert!(
             block
                 .as_deref()
-                .is_some_and(|out| out.contains("\"permissionDecision\":\"deny\""))
+                .is_some_and(|out| out.contains(expected_deny))
         );
 
         let remind = evaluate_guard_payload(
@@ -64,7 +75,7 @@ fn dual_vocabulary_claude_and_antigravity_payloads_and_modes()
         assert!(
             remind
                 .as_deref()
-                .is_some_and(|out| out.contains("\"additionalContext\""))
+                .is_some_and(|out| out.contains(expected_remind))
         );
 
         assert_eq!(
@@ -207,7 +218,14 @@ fn pretooluse_git_push_reminds_on_noise_commits_for_both_harnesses()
         )],
     };
 
-    for payload in [&claude_push, &agy_push] {
+    for (payload, expected_remind, forbidden_deny) in [
+        (
+            &claude_push,
+            "\"additionalContext\"",
+            "\"permissionDecision\"",
+        ),
+        (&agy_push, "\"decision\":\"allow\"", "\"decision\":\"deny\""),
+    ] {
         let out = evaluate_guard_payload(
             payload,
             GuardMode::Block,
@@ -219,8 +237,8 @@ fn pretooluse_git_push_reminds_on_noise_commits_for_both_harnesses()
         let Some(rendered) = out else {
             return Err("expected PreToolUse git push reminder".into());
         };
-        assert!(rendered.contains("\"additionalContext\""));
-        assert!(!rendered.contains("\"permissionDecision\""));
+        assert!(rendered.contains(expected_remind));
+        assert!(!rendered.contains(forbidden_deny));
         assert!(rendered.contains("fixup!"));
     }
 
@@ -293,7 +311,7 @@ fn restore_guard_blocks_dirty_files_and_allows_clean_staged_and_globs()
         &no_noise,
     );
     assert!(blocked_checkout.as_deref().is_some_and(|out| {
-        out.contains("\"permissionDecision\":\"deny\"") && out.contains("git diff -- tracked.txt")
+        out.contains("\"decision\":\"deny\"") && out.contains("git diff -- tracked.txt")
     }));
 
     // `--staged` alone -> allowed even when file is dirty.

@@ -256,39 +256,12 @@ pub(crate) fn load_single_commit_policy(project_dir: &Path) -> SingleCommitPolic
 }
 
 pub(crate) fn read_preference_files(skill: &str, project_dir: &Path) -> Vec<String> {
-    let filename = format!("{skill}.preferences.md");
-    let user_claude_path = std::env::var("CLAUDE_CONFIG_DIR")
-        .ok()
-        .map(|config_dir| PathBuf::from(config_dir).join("skills").join(&filename))
-        .or_else(|| {
-            std::env::var("HOME").ok().map(|home| {
-                PathBuf::from(home)
-                    .join(".claude")
-                    .join("skills")
-                    .join(&filename)
-            })
-        });
-
-    let user_agents_path = std::env::var("HOME").ok().map(|home| {
-        PathBuf::from(home)
-            .join(".agents")
-            .join("skills")
-            .join(&filename)
-    });
-
-    let project_path = std::env::var("CLAUDE_PROJECT_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| project_dir.to_path_buf())
-        .join(".agents")
-        .join("skills")
-        .join(&filename);
-
-    user_claude_path
-        .into_iter()
-        .chain(user_agents_path)
-        .chain(std::iter::once(project_path))
-        .filter_map(|path| std::fs::read_to_string(path).ok())
-        .collect()
+    crate::body::harness_spec::resolve_skill_preference_paths_with(skill, project_dir, &|key| {
+        std::env::var(key).ok()
+    })
+    .into_iter()
+    .filter_map(|path| std::fs::read_to_string(path).ok())
+    .collect()
 }
 
 pub(crate) fn resolve_repo_arg(repo_arg: Option<&str>) -> Result<RepoId, String> {
